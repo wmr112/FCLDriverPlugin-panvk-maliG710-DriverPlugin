@@ -30,13 +30,15 @@ Android 16，kbase UAPI 1.18）**。
 
 ## 底层驱动来源与本地补丁
 
-驱动本体来自开源 **Mesa** 的 `panvk`（`panfrost`）Vulkan 驱动（Mesa 26.3-devel 开发分支）。
-为使其在 Mali-G710 MC10 / MT6983（`/dev/mali0` kbase，UAPI 1.18）上运行，在 Mesa 源码上
-做了 8 个本地修复，并移植了 Android WSI（`VK_KHR_android_surface`、AHB/ANB swapchain、
+驱动本体来自开源 **Mesa** 的 `panvk`（`panfrost`）Vulkan 驱动，源码取自
+[Alhkxsj/mesa](https://github.com/Alhkxsj/mesa) 的 `dimensity-9000` 分支（Mesa 26.3-devel
+开发版，面向天玑 9000 / Mali-G710 的适配）。为使其在 Mali-G710 MC10 / MT6983
+（`/dev/mali0` kbase，UAPI 1.18）上运行，在该源码基础上做了 8 个本地修复，并移植了
+Android WSI（`VK_KHR_android_surface`、AHB/ANB swapchain、
 `vkGetAndroidHardwareBufferPropertiesANDROID`、可被应用直接 `dlopen` 的 ICD 导出符号等），
 再用 Android NDK（Bionic）工具链交叉编译成 `libvulkan_panfrost.so`。
 
-8 个补丁都在 `patches/`（未向 Mesa 上游提交）：
+8 个补丁都在 `patches/`：
 
 | 补丁 | 内容 |
 |---|---|
@@ -50,8 +52,9 @@ Android 16，kbase UAPI 1.18）**。
 | 0008 | 运行时 `dlopen("libui.so")` 查 `GraphicBufferMapper` 获取真实 fourcc / DRM modifier / plane 布局（MTK 为 ARM AFBC `0x0800000000000151`），MTK `private_handle_t` 解码作回退；按 `fstat` 选真正的 dma-buf fd；modifier 无效时返回错误而非空指针崩溃 |
 
 汇总 diff 见 `patches/validated-driver-plus-android-wsi.patch`，验证记录见
-`patches/G710-VALIDATION.md`（含源码快照 commit 与测试环境）。其中 0001–0005 来自该机型的
-驱动调试，0006–0008 是打包成 FCL 插件后在真机上继续定位并补上的。
+`patches/G710-VALIDATION.md`（含源码快照 commit 与测试环境）。其中 0001–0005 为针对该机型的
+驱动修复，已提交到 Alhkxsj/mesa 的 `dimensity-9000` 分支（前 4 个也已并入其 `main`）；
+0006–0008 是打包成 FCL 插件后在真机上继续定位并补上的，目前只在本地 `patches/` 中。
 
 ## 从源码构建 APK
 
