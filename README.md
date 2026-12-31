@@ -1,9 +1,14 @@
 # FCLDriverPlugin — PanVK 26.3 for Mali-G710 (MT6983 / kbase)
 
-Fork of [FCL-Team/FCLDriverPlugin](https://github.com/FCL-Team/FCLDriverPlugin), packaging a
-**Mesa 26.3 panvk (panfrost)** Vulkan driver port for **Mali-G710 MC10 / MediaTek MT6983
-(Dimensity 9000, OnePlus Ace 2V / PHP110, Android 16, kbase UAPI 1.18)** as an
-[Fold Craft Launcher (FCL)](https://github.com/FCL-Team/FoldCraftLauncher) driver plugin APK.
+本仓库 fork 自 [FCL-Team/FCLDriverPlugin](https://github.com/FCL-Team/FCLDriverPlugin)，
+沿用其插件模板（Gradle 配置、Manifest 占位符、jniLibs 目录结构）把一份交叉编译好的
+**Mesa panvk (panfrost)** Vulkan 驱动打包成
+[Fold Craft Launcher (FCL)](https://github.com/FCL-Team/FoldCraftLauncher) 驱动插件 APK。
+适配设备：**Mali-G710 MC10 / MediaTek MT6983（天玑 9000，OnePlus Ace 2V / PHP110，
+Android 16，kbase UAPI 1.18）**。
+
+> 本仓库不是 Mesa 源码仓库，也不是任何 Mesa 分支的 fork：源码改动以补丁形式放在
+> `patches/`，`app/src/main/jniLibs/` 中放的是预编译好的 Android/Bionic 库。
 
 ## 下载与使用
 
@@ -23,9 +28,15 @@ Fork of [FCL-Team/FCLDriverPlugin](https://github.com/FCL-Team/FCLDriverPlugin),
 - 日志确认：`DriverSupp: Loaded custom driver (libvulkan_panfrost.so)`、
   `MESA: info: gralloc: using libui GraphicBufferMapper for buffer layouts`。
 
-## 驱动修复（相对 Alhkxsj/mesa `dimensity-9000` 基线）
+## 底层驱动来源与本地补丁
 
-针对该机型的 8 个本地补丁，全部在 `patches/` 中：
+驱动本体来自开源 **Mesa** 的 `panvk`（`panfrost`）Vulkan 驱动（Mesa 26.3-devel 开发分支）。
+为使其在 Mali-G710 MC10 / MT6983（`/dev/mali0` kbase，UAPI 1.18）上运行，在 Mesa 源码上
+做了 8 个本地修复，并移植了 Android WSI（`VK_KHR_android_surface`、AHB/ANB swapchain、
+`vkGetAndroidHardwareBufferPropertiesANDROID`、可被应用直接 `dlopen` 的 ICD 导出符号等），
+再用 Android NDK（Bionic）工具链交叉编译成 `libvulkan_panfrost.so`。
+
+8 个补丁都在 `patches/`（未向 Mesa 上游提交）：
 
 | 补丁 | 内容 |
 |---|---|
@@ -38,12 +49,9 @@ Fork of [FCL-Team/FCLDriverPlugin](https://github.com/FCL-Team/FCLDriverPlugin),
 | 0007 | kbase 设备能力表补上 `VK_ANDROID_external_memory_android_hardware_buffer` / `VK_ANDROID_native_buffer` / `VK_ANDROID_external_format_resolve`（Android 平台 loader 依赖其实现 `VK_KHR_swapchain`） |
 | 0008 | 运行时 `dlopen("libui.so")` 查 `GraphicBufferMapper` 获取真实 fourcc / DRM modifier / plane 布局（MTK 为 ARM AFBC `0x0800000000000151`），MTK `private_handle_t` 解码作回退；按 `fstat` 选真正的 dma-buf fd；modifier 无效时返回错误而非空指针崩溃 |
 
-此外还移植了 Android WSI（`VK_KHR_android_surface`、AHB/ANB AHB swapchain、
-`vkGetAndroidHardwareBufferPropertiesANDROID`、应用可直接 `dlopen` 的 ICD 导出符号等），
-汇总 diff 见 `patches/validated-driver-plus-android-wsi.patch`。更多验证细节见
-`patches/G710-VALIDATION.md`。
-
-> 这些补丁目前只存在于本 fork / 本地工作区，**未推送到 Alhkxsj/mesa 上游**。
+汇总 diff 见 `patches/validated-driver-plus-android-wsi.patch`，验证记录见
+`patches/G710-VALIDATION.md`（含源码快照 commit 与测试环境）。其中 0001–0005 来自该机型的
+驱动调试，0006–0008 是打包成 FCL 插件后在真机上继续定位并补上的。
 
 ## 从源码构建 APK
 
@@ -94,7 +102,7 @@ README.md
 
 ## 上游与参考
 
-- 模板：[FCL-Team/FCLDriverPlugin](https://github.com/FCL-Team/FCLDriverPlugin)
-- 驱动源码基线：[Alhkxsj/mesa](https://github.com/Alhkxsj/mesa)（`dimensity-9000` 分支）
+- 插件模板（本仓库 fork 来源）：[FCL-Team/FCLDriverPlugin](https://github.com/FCL-Team/FCLDriverPlugin)
+- 驱动上游：[Mesa](https://gitlab.freedesktop.org/mesa/mesa)（`panfrost` / `panvk`）
 - 相关移植参考：[zenithblue-oss/panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android)、
   [FristOneRR/FristOneRR-Panvk-Driver](https://github.com/FristOneRR/FristOneRR-Panvk-Driver)
