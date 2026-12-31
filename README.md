@@ -12,7 +12,7 @@ Android 16，kbase UAPI 1.18）**。
 
 ## 下载与使用
 
-- 成品 APK：仓库根目录的 `PanVK-26.3-G710-fcl-plugin.apk`
+- 成品 APK：从 [Releases](https://github.com/wmr112/FCLDriverPlugin-panvk-maliG710-DriverPlugin/releases/latest) 下载 `PanVK-26.3-G710-fcl-plugin.apk`（仓库代码树不再存放二进制）
   - 包名 `com.mio.plugin.renderer.panvk263g710`，驱动显示名 `PanVK 26.3 G710`，`driver_lib=libvulkan_panfrost.so`，`driver_gpu=mali`
   - 版本 v1.4（versionCode 5）；APK sha256 `8fb0ec3aacf2d4e1443c81b1029c5092a0f00a6f0f735437df8e24037a982457`，内嵌驱动 sha256 `392bdbc6f4fa74d085b021f5a0d59334587cca23fc0ace3377bd011effd40e29`
 - 安装后打开 FCL →「版本设置 → 驱动」选 `PanVK 26.3 G710`，并确保**关闭**「使用系统 Vulkan 驱动」；
@@ -99,7 +99,6 @@ FCL 通过插件 APK 的 manifest metaData 识别驱动插件（由 `app/build.g
 app/                      插件模板 app（build.gradle.kts、Manifest、jniLibs、图标等）
 gradle/, gradlew*         模板 Gradle Wrapper
 patches/                  驱动源码补丁 0001–0008、总 diff、验证记录
-PanVK-26.3-G710-fcl-plugin.apk   预编译成品 APK（v1.4 / versionCode 5）
 README.md
 ```
 
