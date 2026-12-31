@@ -1,0 +1,72 @@
+diff --git a/src/panfrost/vulkan/panvk_kbase_device.c b/src/panfrost/vulkan/panvk_kbase_device.c
+index f7bf6e2..d803d24 100644
+--- a/src/panfrost/vulkan/panvk_kbase_device.c
++++ b/src/panfrost/vulkan/panvk_kbase_device.c
+@@ -453,7 +453,14 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
+       extensions->KHR_calibrated_timestamps = api14;
+       extensions->EXT_calibrated_timestamps = api14;
+       extensions->EXT_conservative_rasterization = api14;
+-      extensions->EXT_multisampled_render_to_single_sampled = api14;
++      /* Disabled by default: older Zink versions set
++       * VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT on
++       * every single-sampled image when this extension is advertised, and
++       * PanVK then allocates 2x/4x/8x/16x companion images for every
++       * texture (a 16 MiB 2048x2048 texture grows to ~496 MiB).  Opt back
++       * in with PANVK_KBASE_EXPERIMENT=msrtss once the client handles it. */
++      extensions->EXT_multisampled_render_to_single_sampled =
++         api14 && kbase_experiment("msrtss");
+       extensions->EXT_rasterization_order_attachment_access = api14;
+       extensions->ARM_rasterization_order_attachment_access = api14;
+       extensions->KHR_pipeline_binary = api14;
+@@ -767,7 +774,8 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
+       features->shaderDeviceClock = api14;
+       features->shaderFmaFloat16 = api14;
+       features->shaderFmaFloat32 = api14;
+-      features->multisampledRenderToSingleSampled = api14;
++      features->multisampledRenderToSingleSampled =
++         api14 && kbase_experiment("msrtss");
+       features->rasterizationOrderColorAttachmentAccess = api14;
+       features->rasterizationOrderDepthAttachmentAccess = api14;
+       features->rasterizationOrderStencilAttachmentAccess = api14;
+diff --git a/src/panfrost/vulkan/tests/panvk_kbase_device_test.c b/src/panfrost/vulkan/tests/panvk_kbase_device_test.c
+index e280b8f..3a690a1 100644
+--- a/src/panfrost/vulkan/tests/panvk_kbase_device_test.c
++++ b/src/panfrost/vulkan/tests/panvk_kbase_device_test.c
+@@ -367,7 +367,7 @@ test_policy(void)
+       .KHR_calibrated_timestamps = true,
+       .EXT_calibrated_timestamps = true,
+       .EXT_conservative_rasterization = true,
+-      .EXT_multisampled_render_to_single_sampled = true,
++      .EXT_multisampled_render_to_single_sampled = false,
+       .EXT_rasterization_order_attachment_access = true,
+       .ARM_rasterization_order_attachment_access = true,
+       .KHR_pipeline_binary = true,
+@@ -652,7 +652,7 @@ test_policy(void)
+       .shaderDeviceClock = true,
+       .shaderFmaFloat16 = true,
+       .shaderFmaFloat32 = true,
+-      .multisampledRenderToSingleSampled = true,
++      .multisampledRenderToSingleSampled = false,
+       .rasterizationOrderColorAttachmentAccess = true,
+       .rasterizationOrderDepthAttachmentAccess = true,
+       .rasterizationOrderStencilAttachmentAccess = true,
+@@ -799,6 +799,19 @@ test_policy(void)
+    assert(!features.robustBufferAccess2 && !features.robustImageAccess2);
+    unsetenv("PANVK_KBASE_EXPERIMENT");
+ 
++   /* MSRTSS is off by default because Zink inflates every single-sampled
++    * texture with 2x..16x companion images; opt back in with the msrtss
++    * experiment token. */
++   assert(!ext.EXT_multisampled_render_to_single_sampled &&
++          !features.multisampledRenderToSingleSampled);
++   setenv("PANVK_KBASE_EXPERIMENT", "msrtss", 1);
++   memset(&ext, 0, sizeof(ext));
++   memset(&features, 0, sizeof(features));
++   panvk_kbase_physical_device_capabilities(&ext, &features);
++   assert(ext.EXT_multisampled_render_to_single_sampled &&
++          features.multisampledRenderToSingleSampled);
++   unsetenv("PANVK_KBASE_EXPERIMENT");
++
+    /* The apiVersion1.0 rollback still restores the 1.0 surface. */
+    setenv("PANVK_KBASE_EXPERIMENT", "apiVersion1.0", 1);
+    props = (struct vk_properties){.apiVersion = VK_API_VERSION_1_4};

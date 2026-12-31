@@ -1,0 +1,1425 @@
+diff --git a/src/android_stub/hardware_stub.cpp b/src/android_stub/hardware_stub.cpp
+index 4cb973f..b20f8de 100644
+--- a/src/android_stub/hardware_stub.cpp
++++ b/src/android_stub/hardware_stub.cpp
+@@ -1,10 +1,13 @@
+ #include <hardware/hardware.h>
++#include <errno.h>
+ 
+ extern "C" {
+ 
+ int hw_get_module(const char *id, const struct hw_module_t **module)
+ {
+-   return 0;
++   if (module)
++      *module = nullptr;
++   return -ENOENT;
+ }
+ 
+ }
+diff --git a/src/android_stub/meson.build b/src/android_stub/meson.build
+index 0e3f27b..3d65949 100644
+--- a/src/android_stub/meson.build
++++ b/src/android_stub/meson.build
+@@ -1,6 +1,6 @@
+ if with_android_stub
+   stub_libs = []
+-  lib_names = ['hardware', 'log', 'nativewindow', 'sync']
++  lib_names = ['log', 'nativewindow', 'sync']
+ 
+   if with_libbacktrace
+     lib_names += ['backtrace']
+@@ -15,7 +15,16 @@ if with_android_stub
+     )
+   endforeach
+ 
++  stub_static_libs = [
++    static_library(
++      'hardware',
++      files('hardware_stub.cpp'),
++      include_directories : inc_include,
++      install : false,
++    )
++  ]
++
+   dep_android = declare_dependency(
+-    link_with : stub_libs,
++    link_with : stub_libs + stub_static_libs,
+   )
+ endif
+diff --git a/src/android_stub/nativewindow_stub.cpp b/src/android_stub/nativewindow_stub.cpp
+index 277b5d5..d33a967 100644
+--- a/src/android_stub/nativewindow_stub.cpp
++++ b/src/android_stub/nativewindow_stub.cpp
+@@ -108,4 +108,50 @@ ANativeWindow_setSharedBufferMode(ANativeWindow *window,
+ {
+    return 0;
+ }
++
++int32_t
++ANativeWindow_getWidth(ANativeWindow *window)
++{
++   return 0;
++}
++
++int32_t
++ANativeWindow_getHeight(ANativeWindow *window)
++{
++   return 0;
++}
++
++int32_t
++ANativeWindow_setBuffersGeometry(ANativeWindow *window, int32_t width,
++                                 int32_t height, int32_t format)
++{
++   return 0;
++}
++
++int32_t
++ANativeWindow_lock(ANativeWindow *window, ANativeWindow_Buffer *outBuffer,
++                   ARect *inOutDirtyBounds)
++{
++   return 0;
++}
++
++int32_t
++ANativeWindow_unlockAndPost(ANativeWindow *window)
++{
++   return 0;
++}
++
++int32_t
++AHardwareBuffer_lock(AHardwareBuffer *buffer, uint64_t usage, int32_t fence,
++                     const ARect *rect, void **outVirtualAddress)
++{
++   return 0;
++}
++
++int32_t
++AHardwareBuffer_unlock(AHardwareBuffer *buffer, int32_t *fence)
++{
++   return 0;
++}
++
+ }
+diff --git a/src/panfrost/lib/kmod/kbase_csf.c b/src/panfrost/lib/kmod/kbase_csf.c
+index be4c879..29bdaf5 100644
+--- a/src/panfrost/lib/kmod/kbase_csf.c
++++ b/src/panfrost/lib/kmod/kbase_csf.c
+@@ -1604,16 +1604,33 @@ check_notifications(struct kbase_csf_context *ctx)
+    if (got != sizeof(notification)) {
+       if (got >= 0)
+          errno = EIO;
++      if (csf_diag())
++         fprintf(stderr, "KBASE_CSF_NOTIFY_BAD_READ got=%zd errno=%d\n", got,
++                 errno);
+       ctx_mark_lost(ctx);
+       return -1;
+    }
+    switch (notification.type) {
+    case BASE_CSF_NOTIFICATION_EVENT:
+       return 0;
+-   case BASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR:
++   case BASE_CSF_NOTIFICATION_GPU_QUEUE_GROUP_ERROR: {
++      if (csf_diag()) {
++         int saved_errno = errno;
++         const struct base_gpu_queue_group_error *err =
++            &notification.payload.csg_error.error;
++         const uint8_t *raw = (const uint8_t *)&notification.payload.csg_error;
++         fprintf(stderr, "KBASE_CSF_CSG_ERROR handle=%u error_type=%u payload=",
++                 notification.payload.csg_error.handle, err->error_type);
++         for (unsigned i = 0; i < sizeof(notification.payload.csg_error); i++)
++            fprintf(stderr, "%02x", raw[i]);
++         fprintf(stderr, "\n");
++         fflush(stderr);
++         errno = saved_errno;
++      }
+       ctx_mark_lost(ctx);
+       errno = EIO;
+       return -1;
++   }
+    case BASE_CSF_NOTIFICATION_CPU_QUEUE_DUMP:
+       return 0;
+    default:
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 6a1d70f..c4204ed 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -919,8 +919,16 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *base, struct pan_kmod_vm *vm,
+ 
+       bo->same_va = (memory_flags & BASE_MEM_SAME_VA) != 0;
+       bo->memory_flags = memory_flags;
++      /* Non-executable allocations are always SAME_VA on 64-bit clients.
++       * Executable allocations normally come from the non-SAME_VA EXEC_VA
++       * zone, but some kernels (e.g. MediaTek MT6983, UAPI 1.18) place them
++       * in the SAME_VA region and return BASE_MEM_SAME_VA together with
++       * BASE_MEM_PROT_GPU_EX.  Accept that layout as long as the kernel
++       * really kept the executable permission. */
+       if (!handle || handle > INT64_MAX || (handle & (KBASE_PAGE_SIZE - 1)) ||
+-          bo->same_va == !!(flags & PAN_KMOD_BO_FLAG_EXECUTABLE)) {
++          (!(flags & PAN_KMOD_BO_FLAG_EXECUTABLE) && !bo->same_va) ||
++          ((flags & PAN_KMOD_BO_FLAG_EXECUTABLE) &&
++           !(memory_flags & BASE_MEM_PROT_GPU_EX))) {
+          errno = EINVAL;
+          goto error_free_memory;
+       }
+@@ -1073,11 +1081,22 @@ kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
+             break;
+          }
+       }
+-      if (import_ret == 0 || errno != EINVAL)
++      if (import_ret) {
++         if (getenv("PANVK_KBASE_TRACE_IMPORT"))
++            fprintf(stderr, "[kbase-import] set=%u errno=%d (%s) variant=%u\n",
++                    i, errno, strerror(errno), import_variant);
++      }
++      if (import_ret == 0)
++         break;
++      if (!getenv("PANVK_KBASE_TRACE_IMPORT") && errno != EINVAL)
+          break;
+    }
+-   if (import_ret)
++   if (import_ret) {
++      if (getenv("PANVK_KBASE_TRACE_IMPORT"))
++         fprintf(stderr, "[kbase-import] failed errno=%d (%s) variant=%d\n",
++                 errno, strerror(errno), import_variant);
+       goto error;
++   }
+ 
+    bool valid = cookie && cookie <= INT64_MAX &&
+                 !(cookie & (KBASE_PAGE_SIZE - 1)) &&
+diff --git a/src/panfrost/vulkan/csf/panvk_kbase_compute_queue.inc b/src/panfrost/vulkan/csf/panvk_kbase_compute_queue.inc
+index dfa7977..4d944a0 100644
+--- a/src/panfrost/vulkan/csf/panvk_kbase_compute_queue.inc
++++ b/src/panfrost/vulkan/csf/panvk_kbase_compute_queue.inc
+@@ -807,7 +807,7 @@ kbase_compute_init_with_priority(struct panvk_gpu_queue *queue,
+     * fragment work per group, and the exception is registered on the
+     * fragment stream of that same group.  On the multi-CSG layout this is
+     * deliberately off (the legacy per-queue groups never set csi_handlers). */
+-   const bool oom_handler =
++   bool oom_handler =
+       single_csg && panvk_device_kbase_heap_ops(dev);
+    struct kbase_csf_group *single_group = NULL;
+    if (single_csg) {
+@@ -839,8 +839,29 @@ kbase_compute_init_with_priority(struct panvk_gpu_queue *queue,
+          dev->kbase.dvs_enabled = false;
+          dev->kbase.dvs_disabled = true;
+       }
+-      if (!single_group)
++      /* Some kernels report UAPI >= 1.18 but do not implement the 40-byte
++       * CS_QUEUE_GROUP_CREATE_1_18 ioctl (ioctl nr 58); for example the
++       * MediaTek MT6983 (Mali-G710) kernel reports UAPI 1.18 and only accepts
++       * the 32-byte 1.6 layout, which cannot carry csi_handlers.  kbase then
++       * rejects a group created with the tiler-OOM exception handler (ENOTSUP).
++       * Retry without the handler and fall back to CPU-driven tiler heap
++       * renewal so device creation succeeds on those kernels. */
++      if (!single_group && oom_handler && errno == ENOTSUP) {
++         oom_handler = false;
++         dev->kbase.tiler_heap_ops = false;
++         single_group = kbase_csf_group_create(dev->kbase.ctx,
++                                               PANVK_SUBQUEUE_COUNT, priority,
++                                               false, 0);
++         if (single_group)
++            mesa_logw("panvk/kbase: kernel has no CS exception-handler CSG "
++                      "layout (UAPI 1.18 without ioctl 58); using the 1.6 "
++                      "layout and CPU tiler-heap renewal\n");
++      }
++      if (!single_group) {
++         mesa_loge("panvk/kbase: kbase_csf_group_create failed: %s\n",
++                   strerror(errno));
+          return VK_ERROR_INITIALIZATION_FAILED;
++      }
+    } else {
+       dev->kbase.dvs_enabled = false;
+       dev->kbase.dvs_disabled = true;
+@@ -1510,7 +1531,13 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
+          rearm[j].target = ++planned[j];
+          uint64_t noop_stream = queue->kbase.init_stream->addr.dev +
+                                 PANVK_SUBQUEUE_COUNT * 4096;
+-         if (!kbase_compute_encode(queue, j, noop_stream, sizeof(uint64_t), heap,
++         /* The rearm streams only drain prior work; keep them on the current
++          * heap so the shared heap descriptor still matches what in-flight
++          * frames read until they have retired. */
++         uint64_t rearm_heap = renew_heap ?
++            kbase_kmod_heap_context(queue->kbase.heap) : heap;
++         if (!kbase_compute_encode(queue, j, noop_stream, sizeof(uint64_t),
++                                   rearm_heap,
+                                    NULL, 0, NULL, 0, NULL, 0, &rearm[j])) {
+             result = VK_ERROR_UNKNOWN;
+             goto out;
+@@ -1691,15 +1718,23 @@ kbase_compute_submit_immediate(struct panvk_gpu_queue *queue,
+    }
+    if (renew_heap) {
+       struct kbase_kmod_heap *old = queue->kbase.heap;
++      /* Drain all previously submitted VT/FRAG work before rewriting the
++       * shared tiler-heap descriptor.  In-flight frames dereference
++       * queue->tiler_heap.desc while running; with async submission (and
++       * without the CS exception-handler CSG layout) the previous frames can
++       * still be executing here, and overwriting base/bottom/top underneath
++       * them corrupts the heap and kills the queue group.  The rearm streams
++       * are encoded with the old heap and run after every prior entry on
++       * those queues, so waiting for them guarantees the descriptor is idle. */
++      const struct kbase_compute_entry *rearm_ptrs[2] = {&rearm[0], &rearm[1]};
++      result = kbase_compute_execute(queue, rearm_ptrs, 2, true);
++      if (result != VK_SUCCESS)
++         goto out;
+       queue->kbase.retired_heap = old;
+       queue->kbase.heap = replacement;
+       replacement = NULL;
+       kbase_graphics_heap_desc(queue, queue->kbase.heap);
+       pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+-      const struct kbase_compute_entry *rearm_ptrs[2] = {&rearm[0], &rearm[1]};
+-      result = kbase_compute_execute(queue, rearm_ptrs, 2, true);
+-      if (result != VK_SUCCESS)
+-         goto out;
+       if (!queue->kbase.hide_retire_enabled ||
+           !kbase_retire_heap_async(queue, old)) {
+          const uint64_t destroy_t0 =
+diff --git a/src/panfrost/vulkan/panvk_android.c b/src/panfrost/vulkan/panvk_android.c
+index 362c6f2..233f050 100644
+--- a/src/panfrost/vulkan/panvk_android.c
++++ b/src/panfrost/vulkan/panvk_android.c
+@@ -123,6 +123,10 @@ panvk_android_anb_init(struct panvk_device *dev,
+                                       PANVK_MAX_PLANES);
+    if (result != VK_SUCCESS)
+       return result;
++   if (mod_info.drmFormatModifier == DRM_FORMAT_MOD_INVALID) {
++      return panvk_errorf(dev->vk.base.device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
++                          "Android native buffer has no DRM format modifier");
++   }
+ 
+    mod_info.pNext = create_info->pNext;
+    const VkExternalMemoryImageCreateInfo external_info = {
+@@ -391,3 +395,16 @@ panvk_android_allocate_ahb_memory(VkDevice device,
+ 
+    return VK_SUCCESS;
+ }
++
++VkResult vk_common_GetAndroidHardwareBufferPropertiesANDROID(
++   VkDevice device_h, const struct AHardwareBuffer *buffer,
++   VkAndroidHardwareBufferPropertiesANDROID *pProperties);
++
++VkResult
++panvk_GetAndroidHardwareBufferPropertiesANDROID(
++   VkDevice device_h, const struct AHardwareBuffer *buffer,
++   VkAndroidHardwareBufferPropertiesANDROID *pProperties)
++{
++   return vk_common_GetAndroidHardwareBufferPropertiesANDROID(device_h, buffer,
++                                                              pProperties);
++}
+diff --git a/src/panfrost/vulkan/panvk_android.h b/src/panfrost/vulkan/panvk_android.h
+index c7edc1a..b4e7b24 100644
+--- a/src/panfrost/vulkan/panvk_android.h
++++ b/src/panfrost/vulkan/panvk_android.h
+@@ -31,6 +31,10 @@ VkResult panvk_android_allocate_ahb_memory(
+    VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
+    const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMemory);
+ 
++VkResult panvk_GetAndroidHardwareBufferPropertiesANDROID(
++   VkDevice device_h, const struct AHardwareBuffer *buffer,
++   VkAndroidHardwareBufferPropertiesANDROID *pProperties);
++
+ #else /* VK_USE_PLATFORM_ANDROID_KHR */
+ 
+ static inline bool
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index bc9dff8..e850e6b 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -492,6 +492,11 @@ panvk_image_init_layouts(struct panvk_image *image,
+ 
+    const struct pan_mod_handler *mod_handler =
+       pan_mod_get_handler(arch, image->vk.drm_format_mod);
++   if (mod_handler == NULL) {
++      return panvk_errorf(image->vk.base.device, VK_ERROR_FORMAT_NOT_SUPPORTED,
++                          "unsupported DRM format modifier 0x%016" PRIx64,
++                          image->vk.drm_format_mod);
++   }
+    const bool should_checksum =
+       arch >= 10 && panvk_should_checksum(image, pCreateInfo, arch);
+    image->crc_safe_external = should_checksum && wsi_info != NULL;
+diff --git a/src/panfrost/vulkan/panvk_instance.c b/src/panfrost/vulkan/panvk_instance.c
+index 034fe74..b97ca63 100644
+--- a/src/panfrost/vulkan/panvk_instance.c
++++ b/src/panfrost/vulkan/panvk_instance.c
+@@ -18,6 +18,7 @@
+ 
+ #include <stdlib.h>
+ #include <string.h>
++#include <unistd.h>
+ 
+ #include "vk_alloc.h"
+ #include "vk_log.h"
+@@ -206,6 +207,9 @@ static const struct vk_instance_extension_table panvk_instance_extensions = {
+ #ifdef VK_USE_PLATFORM_XLIB_KHR
+    .KHR_xlib_surface = true,
+ #endif
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++   .KHR_android_surface = true,
++#endif
+ #ifdef VK_USE_PLATFORM_XLIB_XRANDR_EXT
+    .EXT_acquire_xlib_display = true,
+ #endif
+@@ -245,6 +249,9 @@ static const struct vk_instance_extension_table panvk_kbase_instance_extensions
+ #ifdef VK_USE_PLATFORM_WAYLAND_KHR
+    .KHR_wayland_surface = true,
+ #endif
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++   .KHR_android_surface = true,
++#endif
+ };
+ 
+ /* Surface-free instance table used when kbase WSI is explicitly disabled via
+@@ -267,6 +274,17 @@ panvk_kbase_instance_extension_table(void)
+              ? &panvk_kbase_no_wsi_instance_extensions
+              : &panvk_kbase_instance_extensions;
+ }
++
++/* Launchers (FCL/Zalith plugin, etc.) do not set PANVK_KBASE_DEVICE, and
++ * Android has no DRM render node for the default DRM enumeration path. When
++ * the kbase device node exists, default to it as an explicit kbase device so
++ * that instance extensions and physical-device enumeration match. */
++static bool
++panvk_kbase_use_default_device(void)
++{
++   return !os_get_option("PANVK_KBASE_DEVICE") &&
++          access("/dev/mali0", F_OK) == 0;
++}
+ #endif
+ 
+ static VkResult
+@@ -387,9 +405,14 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+       &dispatch_table, &wsi_instance_entrypoints, false);
+    const struct vk_instance_extension_table *extensions = &panvk_instance_extensions;
+ #ifdef HAVE_PAN_KMOD_KBASE
++   const char *kbase_device = os_get_option("PANVK_KBASE_DEVICE");
++   const char *kbase_restriction = os_get_option("PAN_KMOD_RESTRICT_TO_BACKENDS");
++   if (panvk_kbase_use_default_device()) {
++      kbase_device = "/dev/mali0";
++      kbase_restriction = "kbase";
++   }
+    instance->kbase.selection = panvk_kbase_select_device(
+-      os_get_option("PANVK_KBASE_DEVICE"),
+-      os_get_option("PAN_KMOD_RESTRICT_TO_BACKENDS"), instance->kbase.path);
++      kbase_device, kbase_restriction, instance->kbase.path);
+    if (instance->kbase.selection == PANVK_KBASE_SELECTION_INVALID) {
+       vk_free(pAllocator, instance);
+       return VK_ERROR_INITIALIZATION_FAILED;
+@@ -468,7 +491,7 @@ panvk_EnumerateInstanceExtensionProperties(const char *pLayerName,
+       return panvk_error(NULL, VK_ERROR_LAYER_NOT_PRESENT);
+ 
+ #ifdef HAVE_PAN_KMOD_KBASE
+-   if (os_get_option("PANVK_KBASE_DEVICE")) {
++   if (os_get_option("PANVK_KBASE_DEVICE") || panvk_kbase_use_default_device()) {
+       return vk_enumerate_instance_extension_properties(
+          panvk_kbase_instance_extension_table(), pPropertyCount, pProperties);
+    }
+diff --git a/src/panfrost/vulkan/panvk_instance.h b/src/panfrost/vulkan/panvk_instance.h
+index 6b26aae..5a4f55a 100644
+--- a/src/panfrost/vulkan/panvk_instance.h
++++ b/src/panfrost/vulkan/panvk_instance.h
+@@ -48,7 +48,8 @@ extern uint64_t panvk_debug;
+ #if defined(VK_USE_PLATFORM_WAYLAND_KHR) || \
+     defined(VK_USE_PLATFORM_XCB_KHR) || \
+     defined(VK_USE_PLATFORM_XLIB_KHR) || \
+-    defined(VK_USE_PLATFORM_DISPLAY_KHR)
++    defined(VK_USE_PLATFORM_DISPLAY_KHR) || \
++    defined(VK_USE_PLATFORM_ANDROID_KHR)
+ #define PANVK_USE_WSI_PLATFORM
+ #endif
+ 
+diff --git a/src/panfrost/vulkan/panvk_kbase_device.c b/src/panfrost/vulkan/panvk_kbase_device.c
+index f7bf6e2..01dbd8a 100644
+--- a/src/panfrost/vulkan/panvk_kbase_device.c
++++ b/src/panfrost/vulkan/panvk_kbase_device.c
+@@ -7,6 +7,7 @@
+ 
+ #include "panvk_kbase_device.h"
+ #include "panvk_instance.h"
++#include "vk_android.h"
+ #include "panvk_physical_device.h"
+ #include "panvk_kbase_sync.h"
+ #include "panvk_kbase_timeline.h"
+@@ -233,9 +234,17 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
+    const bool api13 = api12 && !rollback_1_2;
+    const bool api14 = api13 && !rollback_1_3;
+    const bool wsi_enabled = panvk_kbase_wsi_mode() != PANVK_KBASE_WSI_DISABLED;
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++   const bool has_gralloc = vk_android_get_ugralloc() != NULL;
++#endif
+ 
+    if (extensions) {
+       *extensions = (struct vk_device_extension_table){0};
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++      extensions->ANDROID_external_memory_android_hardware_buffer = has_gralloc;
++      extensions->ANDROID_native_buffer = has_gralloc;
++      extensions->ANDROID_external_format_resolve = has_gralloc;
++#endif
+       extensions->KHR_external_memory = true;
+       extensions->KHR_external_memory_fd = true;
+       extensions->EXT_external_memory_dma_buf = true;
+@@ -453,7 +462,14 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
+       extensions->KHR_calibrated_timestamps = api14;
+       extensions->EXT_calibrated_timestamps = api14;
+       extensions->EXT_conservative_rasterization = api14;
+-      extensions->EXT_multisampled_render_to_single_sampled = api14;
++      /* Disabled by default: older Zink versions set
++       * VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT on
++       * every single-sampled image when this extension is advertised, and
++       * PanVK then allocates 2x/4x/8x/16x companion images for every
++       * texture (a 16 MiB 2048x2048 texture grows to ~496 MiB).  Opt back
++       * in with PANVK_KBASE_EXPERIMENT=msrtss once the client handles it. */
++      extensions->EXT_multisampled_render_to_single_sampled =
++         api14 && kbase_experiment("msrtss");
+       extensions->EXT_rasterization_order_attachment_access = api14;
+       extensions->ARM_rasterization_order_attachment_access = api14;
+       extensions->KHR_pipeline_binary = api14;
+@@ -767,7 +783,8 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
+       features->shaderDeviceClock = api14;
+       features->shaderFmaFloat16 = api14;
+       features->shaderFmaFloat32 = api14;
+-      features->multisampledRenderToSingleSampled = api14;
++      features->multisampledRenderToSingleSampled =
++         api14 && kbase_experiment("msrtss");
+       features->rasterizationOrderColorAttachmentAccess = api14;
+       features->rasterizationOrderDepthAttachmentAccess = api14;
+       features->rasterizationOrderStencilAttachmentAccess = api14;
+@@ -862,6 +879,15 @@ panvk_kbase_physical_device_properties(struct vk_properties *properties)
+ 
+    properties->maxTimelineSemaphoreValueDifference = UINT64_MAX;
+ 
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++   const bool has_gralloc = vk_android_get_ugralloc() != NULL;
++   /* VK_ANDROID_external_format_resolve / VK_ANDROID_native_buffer */
++   properties->nullColorAttachmentWithExternalFormatResolve = has_gralloc;
++   properties->externalFormatResolveChromaOffsetX = VK_CHROMA_LOCATION_MIDPOINT;
++   properties->externalFormatResolveChromaOffsetY = VK_CHROMA_LOCATION_MIDPOINT;
++   properties->sharedImage = vk_android_get_front_buffer_usage() != 0;
++#endif
++
+    if (properties->apiVersion < VK_API_VERSION_1_4) {
+       properties->polygonModePointSize = false;
+       properties->maxCullDistances = 0;
+diff --git a/src/panfrost/vulkan/panvk_wsi.c b/src/panfrost/vulkan/panvk_wsi.c
+index 2e942f6..23da704 100644
+--- a/src/panfrost/vulkan/panvk_wsi.c
++++ b/src/panfrost/vulkan/panvk_wsi.c
+@@ -239,6 +239,451 @@ panvk_can_present_on_device(VkPhysicalDevice pdevice, int fd)
+    return match;
+ }
+ 
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++#include <android/native_window.h>
++#include <android/hardware_buffer.h>
++#include "wsi_common_private.h"
++#include "panvk_android.h"
++#include "panvk_device.h"
++#include "panvk_entrypoints.h"
++#include "panvk_image.h"
++#include "vk_object.h"
++
++struct panvk_android_swapchain_image {
++   struct wsi_image base;
++   AHardwareBuffer *ahb;
++};
++
++struct panvk_android_swapchain {
++   struct wsi_swapchain base;
++   ANativeWindow *window;
++   uint32_t next_image;
++   uint64_t completed_present_id;
++   struct panvk_android_swapchain_image images[4];
++};
++
++static VkResult
++panvk_wsi_android_get_support(VkIcdSurfaceBase *surface,
++                              struct wsi_device *wsi_device,
++                              uint32_t queueFamilyIndex,
++                              VkBool32 *pSupported)
++{
++   *pSupported = VK_TRUE;
++   return VK_SUCCESS;
++}
++
++static VkResult
++panvk_wsi_android_get_capabilities2(VkIcdSurfaceBase *surface,
++                                    struct wsi_device *wsi_device,
++                                    const void *info_next,
++                                    VkSurfaceCapabilities2KHR *pSurfaceCapabilities)
++{
++   VkIcdSurfaceAndroid *s = (VkIcdSurfaceAndroid *)surface;
++   int w = s->window ? ANativeWindow_getWidth(s->window) : 64;
++   int h = s->window ? ANativeWindow_getHeight(s->window) : 64;
++   if (w <= 0) w = 64;
++   if (h <= 0) h = 64;
++
++   pSurfaceCapabilities->surfaceCapabilities = (VkSurfaceCapabilitiesKHR){
++      .minImageCount = 2,
++      .maxImageCount = 4,
++      .currentExtent = {(uint32_t)w, (uint32_t)h},
++      .minImageExtent = {1, 1},
++      .maxImageExtent = {4096, 4096},
++      .maxImageArrayLayers = 1,
++      .supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
++      .currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
++      .supportedCompositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR |
++                                 VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
++      .supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                             VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++                             VK_IMAGE_USAGE_SAMPLED_BIT,
++   };
++
++   const VkSurfacePresentModeKHR *mode =
++      vk_find_struct_const(info_next, SURFACE_PRESENT_MODE_KHR);
++   vk_foreach_struct(sType, ext, pSurfaceCapabilities->pNext) {
++      if (sType == VK_STRUCTURE_TYPE_SURFACE_PRESENT_MODE_COMPATIBILITY_KHR) {
++         VkSurfacePresentModeCompatibilityKHR *compat = (void *)ext;
++         const VkPresentModeKHR present_mode =
++            mode ? mode->presentMode : VK_PRESENT_MODE_FIFO_KHR;
++         VK_OUTARRAY_MAKE_TYPED(VkPresentModeKHR, out,
++                                compat->pPresentModes,
++                                &compat->presentModeCount);
++         vk_outarray_append_typed(VkPresentModeKHR, &out, compatible_mode) {
++            *compatible_mode = present_mode;
++         }
++      }
++   }
++   return VK_SUCCESS;
++}
++
++static VkResult
++panvk_wsi_android_get_formats(VkIcdSurfaceBase *surface,
++                              struct wsi_device *wsi_device,
++                              uint32_t *pSurfaceFormatCount,
++                              VkSurfaceFormatKHR *pSurfaceFormats)
++{
++   static const VkSurfaceFormatKHR formats[] = {
++      { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
++      { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
++      { VK_FORMAT_R8G8B8A8_SRGB,  VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
++   };
++   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormatKHR, out, pSurfaceFormats, pSurfaceFormatCount);
++   for (unsigned i = 0; i < ARRAY_SIZE(formats); i++) {
++      vk_outarray_append_typed(VkSurfaceFormatKHR, &out, f) {
++         *f = formats[i];
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++panvk_wsi_android_get_formats2(VkIcdSurfaceBase *surface,
++                               struct wsi_device *wsi_device,
++                               const void *info_next,
++                               uint32_t *pSurfaceFormatCount,
++                               VkSurfaceFormat2KHR *pSurfaceFormats)
++{
++   static const VkSurfaceFormatKHR formats[] = {
++      { VK_FORMAT_R8G8B8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
++      { VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
++      { VK_FORMAT_R8G8B8A8_SRGB,  VK_COLOR_SPACE_SRGB_NONLINEAR_KHR },
++   };
++   VK_OUTARRAY_MAKE_TYPED(VkSurfaceFormat2KHR, out, pSurfaceFormats, pSurfaceFormatCount);
++   for (unsigned i = 0; i < ARRAY_SIZE(formats); i++) {
++      vk_outarray_append_typed(VkSurfaceFormat2KHR, &out, f) {
++         f->surfaceFormat = formats[i];
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++panvk_wsi_android_get_present_modes(VkIcdSurfaceBase *surface,
++                                    struct wsi_device *wsi_device,
++                                    uint32_t *pPresentModeCount,
++                                    VkPresentModeKHR *pPresentModes)
++{
++   static const VkPresentModeKHR modes[] = {
++      VK_PRESENT_MODE_FIFO_KHR,
++      VK_PRESENT_MODE_MAILBOX_KHR,
++      VK_PRESENT_MODE_IMMEDIATE_KHR,
++   };
++   VK_OUTARRAY_MAKE_TYPED(VkPresentModeKHR, out, pPresentModes, pPresentModeCount);
++   for (unsigned i = 0; i < ARRAY_SIZE(modes); i++) {
++      vk_outarray_append_typed(VkPresentModeKHR, &out, m) {
++         *m = modes[i];
++      }
++   }
++   return vk_outarray_status(&out);
++}
++
++static VkResult
++panvk_wsi_android_get_present_rectangles(VkIcdSurfaceBase *surface,
++                                         struct wsi_device *wsi_device,
++                                         uint32_t *pRectCount,
++                                         VkRect2D *pRects)
++{
++   VkIcdSurfaceAndroid *s = (VkIcdSurfaceAndroid *)surface;
++   int w = s->window ? ANativeWindow_getWidth(s->window) : 64;
++   int h = s->window ? ANativeWindow_getHeight(s->window) : 64;
++   if (w <= 0) w = 64;
++   if (h <= 0) h = 64;
++
++   VK_OUTARRAY_MAKE_TYPED(VkRect2D, out, pRects, pRectCount);
++   vk_outarray_append_typed(VkRect2D, &out, r) {
++      r->offset.x = 0;
++      r->offset.y = 0;
++      r->extent.width = (uint32_t)w;
++      r->extent.height = (uint32_t)h;
++   }
++   return vk_outarray_status(&out);
++}
++
++static struct wsi_image *
++panvk_android_swapchain_get_wsi_image(struct wsi_swapchain *swapchain,
++                                     uint32_t image_index)
++{
++   struct panvk_android_swapchain *chain = (struct panvk_android_swapchain *)swapchain;
++   return &chain->images[image_index].base;
++}
++
++static VkResult
++panvk_android_swapchain_acquire_next_image(
++   struct wsi_swapchain *swapchain,
++   const VkAcquireNextImageInfoKHR *info,
++   uint32_t *image_index)
++{
++   struct panvk_android_swapchain *chain = (struct panvk_android_swapchain *)swapchain;
++    uint32_t idx = chain->next_image;
++    chain->next_image = (chain->next_image + 1) % chain->base.image_count;
++    *image_index = idx;
++    return VK_SUCCESS;
++}
++
++static VkResult
++panvk_android_swapchain_release_images(struct wsi_swapchain *swapchain,
++                                       uint32_t count,
++                                       const uint32_t *indices)
++{
++   for (uint32_t i = 0; i < count; i++) {
++      if (indices[i] >= swapchain->image_count)
++         return VK_ERROR_OUT_OF_DATE_KHR;
++
++      swapchain->get_wsi_image(swapchain, indices[i])->acquired = false;
++   }
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++panvk_android_swapchain_wait_for_present2(struct wsi_swapchain *swapchain,
++                                          uint64_t present_id,
++                                          uint64_t timeout)
++{
++   struct panvk_android_swapchain *chain =
++      (struct panvk_android_swapchain *)swapchain;
++
++   return present_id <= chain->completed_present_id ? VK_SUCCESS : VK_TIMEOUT;
++}
++
++static VkResult
++panvk_android_swapchain_queue_present(
++   struct wsi_swapchain *swapchain,
++   uint32_t image_index,
++   uint64_t present_id,
++   const VkPresentRegionKHR *damage)
++{
++   struct panvk_android_swapchain *chain = (struct panvk_android_swapchain *)swapchain;
++   if (image_index >= chain->base.image_count)
++      return VK_ERROR_OUT_OF_DATE_KHR;
++
++   VK_FROM_HANDLE(vk_device, dev, swapchain->device);
++   dev->dispatch_table.DeviceWaitIdle(swapchain->device);
++
++   if (chain->window && chain->images[image_index].ahb) {
++      ANativeWindow_Buffer win_buf;
++      if (ANativeWindow_lock(chain->window, &win_buf, NULL) == 0) {
++         void *ahb_data = NULL;
++         AHardwareBuffer_Desc desc;
++         AHardwareBuffer_describe(chain->images[image_index].ahb, &desc);
++         if (AHardwareBuffer_lock(chain->images[image_index].ahb,
++                                  AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, NULL, &ahb_data) == 0) {
++            uint32_t copy_h = win_buf.height < (int)desc.height ? (uint32_t)win_buf.height : desc.height;
++            uint32_t copy_w = win_buf.width < (int)desc.width ? (uint32_t)win_buf.width : desc.width;
++            for (uint32_t y = 0; y < copy_h; y++) {
++               memcpy((char *)win_buf.bits + y * win_buf.stride * 4,
++                      (char *)ahb_data + y * desc.stride * 4,
++                      copy_w * 4);
++            }
++            AHardwareBuffer_unlock(chain->images[image_index].ahb, NULL);
++         }
++         ANativeWindow_unlockAndPost(chain->window);
++      }
++   }
++
++   chain->completed_present_id = MAX2(chain->completed_present_id, present_id);
++
++   return VK_SUCCESS;
++}
++
++static VkResult
++panvk_android_swapchain_destroy(
++   struct wsi_swapchain *swapchain,
++   const VkAllocationCallbacks *pAllocator)
++{
++   struct panvk_android_swapchain *chain = (struct panvk_android_swapchain *)swapchain;
++   VK_FROM_HANDLE(vk_device, dev, swapchain->device);
++
++   for (uint32_t i = 0; i < chain->base.image_count; i++) {
++      if (chain->images[i].base.image != VK_NULL_HANDLE)
++         dev->dispatch_table.DestroyImage(swapchain->device, chain->images[i].base.image, pAllocator);
++      if (chain->images[i].base.memory != VK_NULL_HANDLE)
++         dev->dispatch_table.FreeMemory(swapchain->device, chain->images[i].base.memory, pAllocator);
++      if (chain->images[i].ahb)
++         AHardwareBuffer_release(chain->images[i].ahb);
++   }
++
++   wsi_swapchain_finish(&chain->base);
++   vk_free2(&dev->alloc, pAllocator, chain);
++   return VK_SUCCESS;
++}
++
++static VkResult
++panvk_wsi_android_create_swapchain(
++   VkIcdSurfaceBase *surface,
++   VkDevice device,
++   struct wsi_device *wsi_device,
++   const VkSwapchainCreateInfoKHR *pCreateInfo,
++   const VkAllocationCallbacks *pAllocator,
++   struct wsi_swapchain **swapchain_out)
++{
++    VK_FROM_HANDLE(vk_device, dev, device);
++    VkResult result;
++    uint32_t num_images = pCreateInfo->minImageCount < 2 ? 2 : pCreateInfo->minImageCount;
++    if (num_images > 4) num_images = 4;
++
++    struct panvk_android_swapchain *chain = vk_zalloc2(
++       &dev->alloc, pAllocator, sizeof(*chain), 8,
++       VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++    if (!chain)
++       return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++    vk_object_base_init(dev, &chain->base.base, VK_OBJECT_TYPE_SWAPCHAIN_KHR);
++    chain->base.wsi = wsi_device;
++    chain->base.device = device;
++    chain->base.alloc = *pAllocator;
++    chain->base.blit.type = WSI_SWAPCHAIN_NO_BLIT;
++    chain->base.destroy = panvk_android_swapchain_destroy;
++    chain->base.get_wsi_image = panvk_android_swapchain_get_wsi_image;
++   chain->base.acquire_next_image = panvk_android_swapchain_acquire_next_image;
++   chain->base.queue_present = panvk_android_swapchain_queue_present;
++   chain->base.wait_for_present2 = panvk_android_swapchain_wait_for_present2;
++   chain->base.release_images = panvk_android_swapchain_release_images;
++   chain->base.image_count = num_images;
++   chain->next_image = 0;
++
++   VkIcdSurfaceAndroid *android_surface = (VkIcdSurfaceAndroid *)surface;
++   chain->window = android_surface->window;
++   if (chain->window) {
++      ANativeWindow_setBuffersGeometry(chain->window,
++                                       pCreateInfo->imageExtent.width,
++                                       pCreateInfo->imageExtent.height,
++                                       WINDOW_FORMAT_RGBA_8888);
++   }
++
++   for (uint32_t i = 0; i < num_images; i++) {
++      AHardwareBuffer_Desc desc = {
++         .width = pCreateInfo->imageExtent.width,
++         .height = pCreateInfo->imageExtent.height,
++         .layers = 1,
++         .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
++         .usage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
++                  AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
++                  AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
++      };
++      if (AHardwareBuffer_allocate(&desc, &chain->images[i].ahb) != 0 || !chain->images[i].ahb) {
++         panvk_android_swapchain_destroy(&chain->base, pAllocator);
++         return VK_ERROR_INITIALIZATION_FAILED;
++      }
++
++      VkExternalMemoryImageCreateInfo emici = {
++         .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++         .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID,
++      };
++      VkImageCreateInfo ici = {
++         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++         .pNext = &emici,
++         .imageType = VK_IMAGE_TYPE_2D,
++         .format = pCreateInfo->imageFormat,
++         .extent = {pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height, 1},
++         .mipLevels = 1,
++         .arrayLayers = 1,
++         .samples = VK_SAMPLE_COUNT_1_BIT,
++         .tiling = VK_IMAGE_TILING_OPTIMAL,
++         .usage = pCreateInfo->imageUsage,
++         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++      };
++      result = dev->dispatch_table.CreateImage(device, &ici, pAllocator, &chain->images[i].base.image);
++      if (result != VK_SUCCESS) {
++         panvk_android_swapchain_destroy(&chain->base, pAllocator);
++         return result;
++      }
++
++      VkAndroidHardwareBufferPropertiesANDROID ahb_props = {
++         .sType = VK_STRUCTURE_TYPE_ANDROID_HARDWARE_BUFFER_PROPERTIES_ANDROID,
++      };
++      result = panvk_GetAndroidHardwareBufferPropertiesANDROID(device, chain->images[i].ahb, &ahb_props);
++      if (result != VK_SUCCESS) {
++         panvk_android_swapchain_destroy(&chain->base, pAllocator);
++         return result;
++      }
++
++      uint32_t chosen_mi = 0;
++      for (uint32_t m = 0; m < 32; m++) {
++         if (ahb_props.memoryTypeBits & (1u << m)) {
++            chosen_mi = m;
++            break;
++         }
++      }
++
++      VkImportAndroidHardwareBufferInfoANDROID imp = {
++         .sType = VK_STRUCTURE_TYPE_IMPORT_ANDROID_HARDWARE_BUFFER_INFO_ANDROID,
++         .buffer = chain->images[i].ahb,
++      };
++      VkMemoryDedicatedAllocateInfo dai = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++         .pNext = &imp,
++         .image = chain->images[i].base.image,
++      };
++      VkMemoryAllocateInfo mai = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++         .pNext = &dai,
++         .allocationSize = ahb_props.allocationSize,
++         .memoryTypeIndex = chosen_mi,
++      };
++      result = dev->dispatch_table.AllocateMemory(device, &mai, pAllocator, &chain->images[i].base.memory);
++      if (result != VK_SUCCESS) {
++         panvk_android_swapchain_destroy(&chain->base, pAllocator);
++         return result;
++      }
++
++      VkBindImageMemoryInfo bmi = {
++         .sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
++         .image = chain->images[i].base.image,
++         .memory = chain->images[i].base.memory,
++         .memoryOffset = 0,
++      };
++      result = dev->dispatch_table.BindImageMemory2(device, 1, &bmi);
++      if (result != VK_SUCCESS) {
++         panvk_android_swapchain_destroy(&chain->base, pAllocator);
++         return result;
++      }
++   }
++
++   *swapchain_out = &chain->base;
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR VkResult VKAPI_CALL
++panvk_CreateAndroidSurfaceKHR(
++   VkInstance _instance,
++   const VkAndroidSurfaceCreateInfoKHR *pCreateInfo,
++   const VkAllocationCallbacks *pAllocator,
++   VkSurfaceKHR *pSurface)
++{
++   VK_FROM_HANDLE(vk_instance, instance, _instance);
++   if (!pCreateInfo || !pCreateInfo->window)
++      return VK_ERROR_INITIALIZATION_FAILED;
++
++   VkIcdSurfaceAndroid *surface = vk_alloc2(
++      &instance->alloc, pAllocator, sizeof(*surface), 8,
++      VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
++   if (!surface)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   surface->base.platform = VK_ICD_WSI_PLATFORM_ANDROID;
++   surface->window = pCreateInfo->window;
++   ANativeWindow_acquire(surface->window);
++
++   *pSurface = VkIcdSurfaceBase_to_handle(&surface->base);
++   return VK_SUCCESS;
++}
++
++static struct wsi_interface panvk_android_wsi_interface = {
++   .get_support = panvk_wsi_android_get_support,
++   .get_capabilities2 = panvk_wsi_android_get_capabilities2,
++   .get_formats = panvk_wsi_android_get_formats,
++   .get_formats2 = panvk_wsi_android_get_formats2,
++   .get_present_modes = panvk_wsi_android_get_present_modes,
++   .get_present_rectangles = panvk_wsi_android_get_present_rectangles,
++   .create_swapchain = panvk_wsi_android_create_swapchain,
++};
++#endif /* VK_USE_PLATFORM_ANDROID_KHR */
++
+ VkResult
+ panvk_wsi_init(struct panvk_physical_device *physical_device)
+ {
+@@ -319,6 +764,11 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
+ 
+    physical_device->vk.wsi_device = &physical_device->wsi_device;
+ 
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++   physical_device->wsi_device.wsi[VK_ICD_WSI_PLATFORM_ANDROID] =
++      &panvk_android_wsi_interface;
++#endif
++
+    return VK_SUCCESS;
+ }
+ 
+diff --git a/src/panfrost/vulkan/tests/panvk_kbase_device_test.c b/src/panfrost/vulkan/tests/panvk_kbase_device_test.c
+index e280b8f..3a690a1 100644
+--- a/src/panfrost/vulkan/tests/panvk_kbase_device_test.c
++++ b/src/panfrost/vulkan/tests/panvk_kbase_device_test.c
+@@ -367,7 +367,7 @@ test_policy(void)
+       .KHR_calibrated_timestamps = true,
+       .EXT_calibrated_timestamps = true,
+       .EXT_conservative_rasterization = true,
+-      .EXT_multisampled_render_to_single_sampled = true,
++      .EXT_multisampled_render_to_single_sampled = false,
+       .EXT_rasterization_order_attachment_access = true,
+       .ARM_rasterization_order_attachment_access = true,
+       .KHR_pipeline_binary = true,
+@@ -652,7 +652,7 @@ test_policy(void)
+       .shaderDeviceClock = true,
+       .shaderFmaFloat16 = true,
+       .shaderFmaFloat32 = true,
+-      .multisampledRenderToSingleSampled = true,
++      .multisampledRenderToSingleSampled = false,
+       .rasterizationOrderColorAttachmentAccess = true,
+       .rasterizationOrderDepthAttachmentAccess = true,
+       .rasterizationOrderStencilAttachmentAccess = true,
+@@ -799,6 +799,19 @@ test_policy(void)
+    assert(!features.robustBufferAccess2 && !features.robustImageAccess2);
+    unsetenv("PANVK_KBASE_EXPERIMENT");
+ 
++   /* MSRTSS is off by default because Zink inflates every single-sampled
++    * texture with 2x..16x companion images; opt back in with the msrtss
++    * experiment token. */
++   assert(!ext.EXT_multisampled_render_to_single_sampled &&
++          !features.multisampledRenderToSingleSampled);
++   setenv("PANVK_KBASE_EXPERIMENT", "msrtss", 1);
++   memset(&ext, 0, sizeof(ext));
++   memset(&features, 0, sizeof(features));
++   panvk_kbase_physical_device_capabilities(&ext, &features);
++   assert(ext.EXT_multisampled_render_to_single_sampled &&
++          features.multisampledRenderToSingleSampled);
++   unsetenv("PANVK_KBASE_EXPERIMENT");
++
+    /* The apiVersion1.0 rollback still restores the 1.0 surface. */
+    setenv("PANVK_KBASE_EXPERIMENT", "apiVersion1.0", 1);
+    props = (struct vk_properties){.apiVersion = VK_API_VERSION_1_4};
+diff --git a/src/panfrost/vulkan/tests/panvk_kbase_instance_test.c b/src/panfrost/vulkan/tests/panvk_kbase_instance_test.c
+index d49ba45..9e73fb5 100644
+--- a/src/panfrost/vulkan/tests/panvk_kbase_instance_test.c
++++ b/src/panfrost/vulkan/tests/panvk_kbase_instance_test.c
+@@ -124,10 +124,14 @@ main(void)
+    VkInstance drm_instance;
+    assert(create_instance(&drm_instance, NULL) == VK_SUCCESS);
+    struct panvk_instance *drm = panvk_instance_from_handle(drm_instance);
+-   assert(drm->kbase.selection == PANVK_KBASE_SELECTION_DEFAULT);
+-   assert(drm->vk.physical_devices.try_create_for_drm == panvk_physical_device_try_create);
+-   assert(!drm->vk.physical_devices.enumerate);
+-   assert(drm->vk.supported_extensions == &panvk_instance_extensions);
++   const bool has_mali0 = access("/dev/mali0", F_OK) == 0;
++   assert(drm->kbase.selection == (has_mali0 ? PANVK_KBASE_SELECTION_EXPLICIT
++                                             : PANVK_KBASE_SELECTION_DEFAULT));
++   assert(drm->vk.physical_devices.try_create_for_drm ==
++          (has_mali0 ? NULL : panvk_physical_device_try_create));
++   assert((drm->vk.physical_devices.enumerate == panvk_enumerate_kbase) == has_mali0);
++   assert(drm->vk.supported_extensions ==
++          (has_mali0 ? &panvk_kbase_instance_extensions : &panvk_instance_extensions));
+    setenv("PANVK_KBASE_DEVICE", "/dev/mali0", 1);
+    VkInstance invalid;
+    assert(create_instance(&invalid, NULL) == VK_ERROR_INITIALIZATION_FAILED);
+diff --git a/src/util/u_gralloc/u_gralloc_fallback.c b/src/util/u_gralloc/u_gralloc_fallback.c
+index 44fb32d..e8590f6 100644
+--- a/src/util/u_gralloc/u_gralloc_fallback.c
++++ b/src/util/u_gralloc/u_gralloc_fallback.c
+@@ -16,13 +16,246 @@
+ 
+ #include <dlfcn.h>
+ #include <errno.h>
++#include <pthread.h>
++#include <stdbool.h>
+ #include <string.h>
++#include <sys/stat.h>
+ 
+ struct fallback_gralloc {
+    struct u_gralloc base;
+    gralloc_module_t *gralloc_module;
+ };
+ 
++/*
++ * Real gralloc layout (fourcc + DRM format modifier + plane layouts).
++ *
++ * Mesa's normal Android build links the mapper5 backend in
++ * u_gralloc_imapper5_api.cpp against libui's GraphicBufferMapper C++ API.
++ * This standalone cross build only ships the legacy fallback (no platform
++ * headers/libs available at build time, and the vendor mapper is HIDL 4.0,
++ * below the AIDL/AIMapper stable-C API), so resolve the handful of exported
++ * GraphicBufferMapper methods from libui.so at runtime instead. The driver
++ * namespace created for custom Vulkan drivers finds libui.so through the
++ * linker namespace chain, just like the system EGL/Vulkan libraries do.
++ *
++ * Linux builds have no libui.so; dlopen simply fails and the legacy
++ * fallback below is used unchanged.
++ */
++struct fallback_libui_vec {
++   void *begin;
++   void *end;
++   void *cap;
++};
++
++struct fallback_libui {
++   pthread_once_t once;
++   bool ready;
++   void *so;
++   int (*get_fourcc)(void *self, const native_handle_t *handle,
++                     uint32_t *out);
++   int (*get_modifier)(void *self, const native_handle_t *handle,
++                       uint64_t *out);
++   int (*get_layers)(void *self, const native_handle_t *handle, uint64_t *out);
++   int (*get_alloc_size)(void *self, const native_handle_t *handle,
++                         uint64_t *out);
++   int (*get_plane_layouts)(void *self, const native_handle_t *handle,
++                            struct fallback_libui_vec *out);
++   /* sizeof(android::GraphicBufferMapper) == 16 on arm64, keep headroom and
++    * over-align since the object starts with a unique_ptr. */
++   unsigned char mapper[64] __attribute__((aligned(16)));
++};
++
++static struct fallback_libui fallback_libui = {
++   .once = PTHREAD_ONCE_INIT,
++};
++
++/* libc++ ABI: sizeof(std::vector<PlaneLayout>) == 24, PlaneLayout is 88 bytes
++ * on arm64 (vector<PlaneLayoutComponent> components at +0, offsetInBytes at
++ * +24, strideInBytes at +40; see aidl PlaneLayout). */
++#define LIBUI_VECTOR_SIZE 24
++#define LIBUI_PLANE_LAYOUT_SIZE 88
++#define LIBUI_PLANE_LAYOUT_OFFSET 24
++#define LIBUI_PLANE_LAYOUT_STRIDE 40
++
++static void
++fallback_libui_init(void)
++{
++   struct fallback_libui *lui = &fallback_libui;
++   void *so = dlopen("libui.so", RTLD_NOW | RTLD_LOCAL);
++   if (!so)
++      return;
++
++   void (*ctor)(void *) = (void (*)(void *))dlsym(
++      so, "_ZN7android19GraphicBufferMapperC1Ev");
++   lui->get_fourcc = (void *)dlsym(
++      so, "_ZN7android19GraphicBufferMapper20getPixelFormatFourCCEPK13native_handlePj");
++   lui->get_modifier = (void *)dlsym(
++      so, "_ZN7android19GraphicBufferMapper22getPixelFormatModifierEPK13native_handlePm");
++   lui->get_layers = (void *)dlsym(
++      so, "_ZN7android19GraphicBufferMapper13getLayerCountEPK13native_handlePm");
++   lui->get_alloc_size = (void *)dlsym(
++      so, "_ZN7android19GraphicBufferMapper17getAllocationSizeEPK13native_handlePm");
++   lui->get_plane_layouts = (void *)dlsym(
++      so,
++      "_ZN7android19GraphicBufferMapper15getPlaneLayoutsEPK13native_handle"
++      "PNSt3__16vectorIN4aidl7android8hardware8graphics6common11PlaneLayoutE"
++      "NS4_9allocatorISB_EEEE");
++   if (!ctor || !lui->get_fourcc || !lui->get_modifier ||
++       !lui->get_plane_layouts)
++      return;
++
++   memset(lui->mapper, 0, sizeof(lui->mapper));
++   ctor(lui->mapper);
++   lui->so = so;
++   lui->ready = true;
++   mesa_logi("gralloc: using libui GraphicBufferMapper for buffer layouts");
++}
++
++static int
++fallback_pick_dmabuf_fd(const native_handle_t *handle, int index)
++{
++   if (!handle || index < 0 || index >= handle->numFds)
++      return -1;
++   struct stat st;
++   if (fstat(handle->data[index], &st) == 0 && st.st_size > 0)
++      return handle->data[index];
++   /* MediaTek gralloc handles keep gralloc_extra at data[0]; pick the fd
++    * that actually backs the allocation (dma-buf reports its size). */
++   for (int i = 0; i < handle->numFds; i++) {
++      if (fstat(handle->data[i], &st) == 0 && st.st_size > 0)
++         return handle->data[i];
++   }
++   return handle->data[index];
++}
++
++static int
++fallback_libui_get_buffer_info(struct u_gralloc_buffer_handle *hnd,
++                               struct u_gralloc_buffer_basic_info *out)
++{
++   struct fallback_libui *lui = &fallback_libui;
++   pthread_once(&lui->once, fallback_libui_init);
++   if (!lui->ready || !hnd->handle || hnd->handle->numFds <= 0)
++      return -ENOTSUP;
++
++   uint32_t fourcc = 0;
++   uint64_t modifier = DRM_FORMAT_MOD_INVALID;
++   if (lui->get_fourcc(lui->mapper, hnd->handle, &fourcc) != 0 ||
++       lui->get_modifier(lui->mapper, hnd->handle, &modifier) != 0 ||
++       modifier == DRM_FORMAT_MOD_INVALID)
++      return -ENOTSUP;
++
++   struct fallback_libui_vec layouts = {0};
++   if (lui->get_plane_layouts(lui->mapper, hnd->handle, &layouts) != 0 ||
++       !layouts.begin || !layouts.end)
++      return -ENOTSUP;
++
++   size_t n = ((const char *)layouts.end - (const char *)layouts.begin) /
++              LIBUI_PLANE_LAYOUT_SIZE;
++   if (((const char *)layouts.end - (const char *)layouts.begin) %
++          LIBUI_PLANE_LAYOUT_SIZE ||
++       n < 1 || n > ARRAY_SIZE(out->strides))
++      return -ENOTSUP;
++
++   memset(out, 0, sizeof(*out));
++   out->drm_fourcc = fourcc;
++   out->modifier = modifier;
++   out->num_planes = n;
++   out->layer_count = 1;
++   if (lui->get_layers &&
++       lui->get_layers(lui->mapper, hnd->handle, &out->layer_count) != 0)
++      out->layer_count = 1;
++   if (lui->get_alloc_size)
++      lui->get_alloc_size(lui->mapper, hnd->handle, &out->alloc_size);
++
++   int fd_index = 0;
++   for (size_t i = 0; i < n; i++) {
++      const char *pl = (const char *)layouts.begin + i * LIBUI_PLANE_LAYOUT_SIZE;
++      int64_t offset, stride;
++      memcpy(&offset, pl + LIBUI_PLANE_LAYOUT_OFFSET, sizeof(offset));
++      memcpy(&stride, pl + LIBUI_PLANE_LAYOUT_STRIDE, sizeof(stride));
++      out->offsets[i] = offset;
++      out->strides[i] = stride;
++      if (i > 0 && offset == 0)
++         fd_index++;
++      if (fd_index >= hnd->handle->numFds)
++         return -ENOTSUP;
++      out->fds[i] = fallback_pick_dmabuf_fd(hnd->handle, fd_index);
++   }
++
++   /* The std::vector storage is allocated by libui's libc++; intentionally
++    * left to the process (a handful of small allocations per image). */
++   return 0;
++}
++
++/*
++ * Last-resort fallback for MediaTek gralloc4 buffers when libui cannot be
++ * reached (e.g. outside an app namespace). MediaTek's drm_modifier_from_handle
++ * decodes the ARM AFBC modifier from private_handle_t::flags at +0x90 (and the
++ * wide-block selector at +0xc0). Guard with the geometry fields that
++ * immediately precede flags so non-MTK handles are never misread.
++ */
++static int
++mtk_handle_basic_info(struct u_gralloc_buffer_handle *hnd,
++                      struct u_gralloc_buffer_basic_info *out)
++{
++   const native_handle_t *h = hnd->handle;
++   if (!h || h->numFds < 1 || h->numInts < 16)
++      return -ENOTSUP;
++   size_t size = sizeof(native_handle_t) +
++                 (size_t)(h->numFds + h->numInts) * sizeof(int);
++   if (size < 0xd0)
++      return -ENOTSUP;
++
++   const unsigned char *p = (const unsigned char *)h;
++   uint32_t width, height, format, stride;
++   memcpy(&width, p + 0x1c, 4);   /* private_handle_t::width */
++   memcpy(&height, p + 0x20, 4);  /* private_handle_t::height */
++   memcpy(&format, p + 0x24, 4);  /* private_handle_t::format (HAL) */
++   memcpy(&stride, p + 0x28, 4);  /* private_handle_t::stride (pixels) */
++   if (width == 0 || height == 0 || format != (uint32_t)hnd->hal_format ||
++       stride != (uint32_t)hnd->pixel_stride)
++      return -ENOTSUP;
++
++   int fourcc = get_fourcc_from_hal_format(hnd->hal_format);
++   int bpp = get_hal_format_bpp(hnd->hal_format);
++   if (fourcc < 0 || bpp <= 0)
++      return -ENOTSUP;
++
++   uint64_t flags;
++   memcpy(&flags, p + 0x90, sizeof(flags));
++   uint64_t modifier;
++   if (flags & (1ull << 5)) { /* AFBC */
++      uint64_t block_mode;
++      if (!(flags & (1ull << 36))) {
++         block_mode = (flags & (1ull << 38)) ? 3 : 1;
++      } else {
++         uint32_t wide;
++         memcpy(&wide, p + 0xc0, 4);
++         block_mode = wide == 0 ? 2 : 4;
++      }
++      modifier = 0x0800000000000000ull | block_mode;
++      if ((flags >> 37) & 1) modifier |= 1ull << 8;  /* TILED */
++      if ((flags >> 35) & 1) modifier |= 1ull << 5;  /* SPLIT */
++      if ((flags >> 39) & 1) modifier |= 1ull << 10;
++      if ((flags >> 40) & 1) modifier |= 1ull << 11;
++      if ((flags >> 41) & 1) modifier |= 1ull << 4;  /* YTR */
++      if ((flags >> 42) & 1) modifier |= 1ull << 6;  /* SPARSE */
++      if ((flags >> 43) & 1) modifier |= 1ull << 12;
++   } else {
++      modifier = (flags & (1ull << 34)) ? 0x0400000000000002ull : 0;
++   }
++
++   memset(out, 0, sizeof(*out));
++   out->drm_fourcc = fourcc;
++   out->modifier = modifier;
++   out->num_planes = 1;
++   out->layer_count = 1;
++   out->fds[0] = fallback_pick_dmabuf_fd(h, 0);
++   out->offsets[0] = 0;
++   out->strides[0] = hnd->pixel_stride * bpp;
++   return 0;
++}
++
+ /* returns # of fds, and by reference the actual fds */
+ static unsigned
+ get_native_buffer_fds(const native_handle_t *handle, int fds[3])
+@@ -109,6 +342,11 @@ fallback_gralloc_get_buffer_info(struct u_gralloc *gralloc,
+    if (hnd->handle->numFds == 0)
+       return -EINVAL;
+ 
++   if (fallback_libui_get_buffer_info(hnd, out) == 0)
++      return 0;
++   if (mtk_handle_basic_info(hnd, out) == 0)
++      return 0;
++
+    if (is_hal_format_yuv(hnd->hal_format)) {
+       int ret = fallback_gralloc_get_yuv_info(gralloc, hnd, out);
+       /*
+@@ -156,6 +394,14 @@ fallback_gralloc_get_buffer_info(struct u_gralloc *gralloc,
+    }
+ #endif
+ 
++   /* A buffer whose modifier could not be determined cannot be imported by
++    * drivers that require a valid pan_mod handler; refuse it explicitly
++    * instead of handing DRM_FORMAT_MOD_INVALID up the stack. */
++   if (out->modifier == DRM_FORMAT_MOD_INVALID) {
++      mesa_loge("gralloc: unable to determine buffer modifier");
++      return -ENOTSUP;
++   }
++
+    return 0;
+ }
+ 
+diff --git a/src/vulkan/meson.build b/src/vulkan/meson.build
+index a24d9d3..8d09f00 100644
+--- a/src/vulkan/meson.build
++++ b/src/vulkan/meson.build
+@@ -9,8 +9,11 @@ vulkan_icd_link_depends = []
+ if with_platform_android
+   vulkan_icd_symbols = files('vulkan-icd-android-symbols.txt')
+   if with_ld_version_script
+-    vulkan_icd_link_args += ['-Wl,--version-script', join_paths(meson.current_source_dir(), 'vulkan-android.sym')]
+-    vulkan_icd_link_depends += files('vulkan-android.sym')
++    # Application-loadable ICD: export HAL HMI plus the generic ICD loader
++    # entry points (vk_icdGetInstanceProcAddr etc.) so the .so can be dlopen'd
++    # by an ordinary app process (FCL / AdrenoTools-style loaders).
++    vulkan_icd_link_args += ['-Wl,--version-script', join_paths(meson.current_source_dir(), 'vulkan-app-loader.sym')]
++    vulkan_icd_link_depends += files('vulkan-app-loader.sym')
+   endif
+ else
+   vulkan_icd_symbols = files('vulkan-icd-symbols.txt')
+diff --git a/src/vulkan/runtime/vk_android.c b/src/vulkan/runtime/vk_android.c
+index 26dc74b..31e9dd0 100644
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -53,6 +53,7 @@
+ #endif
+ 
+ #include <unistd.h>
++#include <sys/stat.h>
+ 
+ static struct u_gralloc *_gralloc;
+ 
+@@ -208,6 +209,26 @@ vk_gralloc_to_drm_explicit_layout(
+    return VK_SUCCESS;
+ }
+ 
++static int
++vk_android_pick_dmabuf_fd(const native_handle_t *handle)
++{
++   if (!handle || handle->numFds <= 0)
++      return -1;
++
++   /* Standard gralloc layouts put the dma-buf first, but some vendors
++    * (e.g. MediaTek) store an "extra" anon fd at index 0 and the dma-buf
++    * later. A dma-buf reports the allocation size through fstat, while the
++    * side-band fds (gralloc_extra, ashmem) report zero. */
++   struct stat st;
++   if (fstat(handle->data[0], &st) == 0 && st.st_size > 0)
++      return handle->data[0];
++   for (int i = 1; i < handle->numFds; i++) {
++      if (fstat(handle->data[i], &st) == 0 && st.st_size > 0)
++         return handle->data[i];
++   }
++   return handle->data[0];
++}
++
+ VkResult
+ vk_android_import_anb_memory(struct vk_device *device,
+                              struct vk_image *image,
+@@ -216,7 +237,7 @@ vk_android_import_anb_memory(struct vk_device *device,
+ {
+    assert(anb && anb->handle && anb->handle->numFds > 0);
+ 
+-   int dma_buf_fd = anb->handle->data[0];
++   int dma_buf_fd = vk_android_pick_dmabuf_fd(anb->handle);
+ 
+    /* Query image memory requirements for size and supported memory types */
+    VkMemoryRequirements mem_reqs;
+diff --git a/src/vulkan/vulkan-app-loader.sym b/src/vulkan/vulkan-app-loader.sym
+new file mode 100644
+index 0000000..0aee435
+--- /dev/null
++++ b/src/vulkan/vulkan-app-loader.sym
+@@ -0,0 +1,12 @@
++{
++	global:
++		# HAL entry point (kept: the same .so stays usable as a HAL module).
++		HMI;
++		# Generic ICD entry points for application hot-loading
++		# (dlopen + vk_icdGetInstanceProcAddr negotiation).
++		vk_icdGetInstanceProcAddr;
++		vk_icdGetPhysicalDeviceProcAddr;
++		vk_icdNegotiateLoaderICDInterfaceVersion;
++	local:
++		*;
++};
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index d2c91bd..6a69b4a 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -23,6 +23,9 @@
+ 
+ #include "wsi_common_private.h"
+ #include "wsi_common_entrypoints.h"
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++#include <android/native_window.h>
++#endif
+ #include "util/u_debug.h"
+ #include "util/macros.h"
+ #include "util/os_file.h"
+@@ -388,6 +391,13 @@ wsi_DestroySurfaceKHR(VkInstance _instance,
+       return;
+    }
+ #endif
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++   if (surface->platform == VK_ICD_WSI_PLATFORM_ANDROID) {
++      VkIcdSurfaceAndroid *android_surface = (VkIcdSurfaceAndroid *)surface;
++      if (android_surface->window)
++         ANativeWindow_release(android_surface->window);
++   }
++#endif
+ 
+    vk_free2(&instance->alloc, pAllocator, surface);
+ }

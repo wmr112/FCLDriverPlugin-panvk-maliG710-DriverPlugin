@@ -1,0 +1,419 @@
+From: wmr112 <wmr112@users.noreply.github.com>
+Subject: [PATCH 0008] panvk/android: query gralloc layout via libui GraphicBufferMapper; pick dma-buf fd
+
+On the OnePlus Ace 2V (MT6983, Android 16, vendor API 31) the custom Android
+Bionic build of libvulkan_panfrost.so only compiled u_gralloc's legacy
+fallback (no libui / libgralloctypes headers in the standalone cross env and
+the vendor only ships a HIDL mapper@4.0, below the AIMapper stable-C API).
+The fallback reports DRM_FORMAT_MOD_INVALID, which left pan_image_layout_init
+with a NULL mod handler and crashed (SIGSEGV) as soon as the AOSP loader's
+swapchain called vkCreateImage(VkNativeBufferANDROID) from eglMakeCurrent.
+
+Changes:
+- u_gralloc_fallback: lazily dlopen libui.so and resolve the exported
+  android::GraphicBufferMapper methods (ctor, getPixelFormatFourCC,
+  getPixelFormatModifier, getLayerCount, getAllocationSize and the
+  vector<PlaneLayout> getPlaneLayouts overload). This returns the real
+  fourcc, DRM modifier (MTK: ARM AFBC 0x0800000000000151), plane offsets and
+  strides. A MediaTek private_handle_t decoder (flags at +0x90 / wide-block
+  at +0xc0, same formula as the vendor mapper's drm_modifier_from_handle)
+  is kept as a last resort. Handles whose modifier still cannot be resolved
+  are refused instead of propagating DRM_FORMAT_MOD_INVALID.
+- u_gralloc_fallback / vk_android: pick the dmabuf fd among handle->data[] by
+  fstat size > 0 instead of assuming data[0]; MediaTek handles store
+  gralloc_extra (anon_inode) at [0], the dma-buf at [1] and ashmem at [2],
+  so importing data[0] made kbase MEM_IMPORT fail with ENOMEM.
+- panvk_android / panvk_image: fail cleanly if the ANB modifier is INVALID
+  or no pan_mod handler matches instead of dereferencing a NULL handler.
+- kbase_kmod: optional PANVK_KBASE_TRACE_IMPORT diagnostics for MEM_IMPORT.
+
+Verified in Termux (Bionic) using FCL's libandroidnsbypass/liblinkerhook
+namespace chain: vkCreateImage with a 2411x1078 RGBA_8888 AFBC gralloc buffer
+returns VK_SUCCESS and the image is destroyed cleanly.
+
+diff --git a/src/util/u_gralloc/u_gralloc_fallback.c b/src/util/u_gralloc/u_gralloc_fallback.c
+index 44fb32d..e8590f6 100644
+--- a/src/util/u_gralloc/u_gralloc_fallback.c
++++ b/src/util/u_gralloc/u_gralloc_fallback.c
+@@ -16,13 +16,246 @@
+ 
+ #include <dlfcn.h>
+ #include <errno.h>
++#include <pthread.h>
++#include <stdbool.h>
+ #include <string.h>
++#include <sys/stat.h>
+ 
+ struct fallback_gralloc {
+    struct u_gralloc base;
+    gralloc_module_t *gralloc_module;
+ };
+ 
++/*
++ * Real gralloc layout (fourcc + DRM format modifier + plane layouts).
++ *
++ * Mesa's normal Android build links the mapper5 backend in
++ * u_gralloc_imapper5_api.cpp against libui's GraphicBufferMapper C++ API.
++ * This standalone cross build only ships the legacy fallback (no platform
++ * headers/libs available at build time, and the vendor mapper is HIDL 4.0,
++ * below the AIDL/AIMapper stable-C API), so resolve the handful of exported
++ * GraphicBufferMapper methods from libui.so at runtime instead. The driver
++ * namespace created for custom Vulkan drivers finds libui.so through the
++ * linker namespace chain, just like the system EGL/Vulkan libraries do.
++ *
++ * Linux builds have no libui.so; dlopen simply fails and the legacy
++ * fallback below is used unchanged.
++ */
++struct fallback_libui_vec {
++   void *begin;
++   void *end;
++   void *cap;
++};
++
++struct fallback_libui {
++   pthread_once_t once;
++   bool ready;
++   void *so;
++   int (*get_fourcc)(void *self, const native_handle_t *handle,
++                     uint32_t *out);
++   int (*get_modifier)(void *self, const native_handle_t *handle,
++                       uint64_t *out);
++   int (*get_layers)(void *self, const native_handle_t *handle, uint64_t *out);
++   int (*get_alloc_size)(void *self, const native_handle_t *handle,
++                         uint64_t *out);
++   int (*get_plane_layouts)(void *self, const native_handle_t *handle,
++                            struct fallback_libui_vec *out);
++   /* sizeof(android::GraphicBufferMapper) == 16 on arm64, keep headroom and
++    * over-align since the object starts with a unique_ptr. */
++   unsigned char mapper[64] __attribute__((aligned(16)));
++};
++
++static struct fallback_libui fallback_libui = {
++   .once = PTHREAD_ONCE_INIT,
++};
++
++/* libc++ ABI: sizeof(std::vector<PlaneLayout>) == 24, PlaneLayout is 88 bytes
++ * on arm64 (vector<PlaneLayoutComponent> components at +0, offsetInBytes at
++ * +24, strideInBytes at +40; see aidl PlaneLayout). */
++#define LIBUI_VECTOR_SIZE 24
++#define LIBUI_PLANE_LAYOUT_SIZE 88
++#define LIBUI_PLANE_LAYOUT_OFFSET 24
++#define LIBUI_PLANE_LAYOUT_STRIDE 40
++
++static void
++fallback_libui_init(void)
++{
++   struct fallback_libui *lui = &fallback_libui;
++   void *so = dlopen("libui.so", RTLD_NOW | RTLD_LOCAL);
++   if (!so)
++      return;
++
++   void (*ctor)(void *) = (void (*)(void *))dlsym(
++      so, "_ZN7android19GraphicBufferMapperC1Ev");
++   lui->get_fourcc = (void *)dlsym(
++      so, "_ZN7android19GraphicBufferMapper20getPixelFormatFourCCEPK13native_handlePj");
++   lui->get_modifier = (void *)dlsym(
++      so, "_ZN7android19GraphicBufferMapper22getPixelFormatModifierEPK13native_handlePm");
++   lui->get_layers = (void *)dlsym(
++      so, "_ZN7android19GraphicBufferMapper13getLayerCountEPK13native_handlePm");
++   lui->get_alloc_size = (void *)dlsym(
++      so, "_ZN7android19GraphicBufferMapper17getAllocationSizeEPK13native_handlePm");
++   lui->get_plane_layouts = (void *)dlsym(
++      so,
++      "_ZN7android19GraphicBufferMapper15getPlaneLayoutsEPK13native_handle"
++      "PNSt3__16vectorIN4aidl7android8hardware8graphics6common11PlaneLayoutE"
++      "NS4_9allocatorISB_EEEE");
++   if (!ctor || !lui->get_fourcc || !lui->get_modifier ||
++       !lui->get_plane_layouts)
++      return;
++
++   memset(lui->mapper, 0, sizeof(lui->mapper));
++   ctor(lui->mapper);
++   lui->so = so;
++   lui->ready = true;
++   mesa_logi("gralloc: using libui GraphicBufferMapper for buffer layouts");
++}
++
++static int
++fallback_pick_dmabuf_fd(const native_handle_t *handle, int index)
++{
++   if (!handle || index < 0 || index >= handle->numFds)
++      return -1;
++   struct stat st;
++   if (fstat(handle->data[index], &st) == 0 && st.st_size > 0)
++      return handle->data[index];
++   /* MediaTek gralloc handles keep gralloc_extra at data[0]; pick the fd
++    * that actually backs the allocation (dma-buf reports its size). */
++   for (int i = 0; i < handle->numFds; i++) {
++      if (fstat(handle->data[i], &st) == 0 && st.st_size > 0)
++         return handle->data[i];
++   }
++   return handle->data[index];
++}
++
++static int
++fallback_libui_get_buffer_info(struct u_gralloc_buffer_handle *hnd,
++                               struct u_gralloc_buffer_basic_info *out)
++{
++   struct fallback_libui *lui = &fallback_libui;
++   pthread_once(&lui->once, fallback_libui_init);
++   if (!lui->ready || !hnd->handle || hnd->handle->numFds <= 0)
++      return -ENOTSUP;
++
++   uint32_t fourcc = 0;
++   uint64_t modifier = DRM_FORMAT_MOD_INVALID;
++   if (lui->get_fourcc(lui->mapper, hnd->handle, &fourcc) != 0 ||
++       lui->get_modifier(lui->mapper, hnd->handle, &modifier) != 0 ||
++       modifier == DRM_FORMAT_MOD_INVALID)
++      return -ENOTSUP;
++
++   struct fallback_libui_vec layouts = {0};
++   if (lui->get_plane_layouts(lui->mapper, hnd->handle, &layouts) != 0 ||
++       !layouts.begin || !layouts.end)
++      return -ENOTSUP;
++
++   size_t n = ((const char *)layouts.end - (const char *)layouts.begin) /
++              LIBUI_PLANE_LAYOUT_SIZE;
++   if (((const char *)layouts.end - (const char *)layouts.begin) %
++          LIBUI_PLANE_LAYOUT_SIZE ||
++       n < 1 || n > ARRAY_SIZE(out->strides))
++      return -ENOTSUP;
++
++   memset(out, 0, sizeof(*out));
++   out->drm_fourcc = fourcc;
++   out->modifier = modifier;
++   out->num_planes = n;
++   out->layer_count = 1;
++   if (lui->get_layers &&
++       lui->get_layers(lui->mapper, hnd->handle, &out->layer_count) != 0)
++      out->layer_count = 1;
++   if (lui->get_alloc_size)
++      lui->get_alloc_size(lui->mapper, hnd->handle, &out->alloc_size);
++
++   int fd_index = 0;
++   for (size_t i = 0; i < n; i++) {
++      const char *pl = (const char *)layouts.begin + i * LIBUI_PLANE_LAYOUT_SIZE;
++      int64_t offset, stride;
++      memcpy(&offset, pl + LIBUI_PLANE_LAYOUT_OFFSET, sizeof(offset));
++      memcpy(&stride, pl + LIBUI_PLANE_LAYOUT_STRIDE, sizeof(stride));
++      out->offsets[i] = offset;
++      out->strides[i] = stride;
++      if (i > 0 && offset == 0)
++         fd_index++;
++      if (fd_index >= hnd->handle->numFds)
++         return -ENOTSUP;
++      out->fds[i] = fallback_pick_dmabuf_fd(hnd->handle, fd_index);
++   }
++
++   /* The std::vector storage is allocated by libui's libc++; intentionally
++    * left to the process (a handful of small allocations per image). */
++   return 0;
++}
++
++/*
++ * Last-resort fallback for MediaTek gralloc4 buffers when libui cannot be
++ * reached (e.g. outside an app namespace). MediaTek's drm_modifier_from_handle
++ * decodes the ARM AFBC modifier from private_handle_t::flags at +0x90 (and the
++ * wide-block selector at +0xc0). Guard with the geometry fields that
++ * immediately precede flags so non-MTK handles are never misread.
++ */
++static int
++mtk_handle_basic_info(struct u_gralloc_buffer_handle *hnd,
++                      struct u_gralloc_buffer_basic_info *out)
++{
++   const native_handle_t *h = hnd->handle;
++   if (!h || h->numFds < 1 || h->numInts < 16)
++      return -ENOTSUP;
++   size_t size = sizeof(native_handle_t) +
++                 (size_t)(h->numFds + h->numInts) * sizeof(int);
++   if (size < 0xd0)
++      return -ENOTSUP;
++
++   const unsigned char *p = (const unsigned char *)h;
++   uint32_t width, height, format, stride;
++   memcpy(&width, p + 0x1c, 4);   /* private_handle_t::width */
++   memcpy(&height, p + 0x20, 4);  /* private_handle_t::height */
++   memcpy(&format, p + 0x24, 4);  /* private_handle_t::format (HAL) */
++   memcpy(&stride, p + 0x28, 4);  /* private_handle_t::stride (pixels) */
++   if (width == 0 || height == 0 || format != (uint32_t)hnd->hal_format ||
++       stride != (uint32_t)hnd->pixel_stride)
++      return -ENOTSUP;
++
++   int fourcc = get_fourcc_from_hal_format(hnd->hal_format);
++   int bpp = get_hal_format_bpp(hnd->hal_format);
++   if (fourcc < 0 || bpp <= 0)
++      return -ENOTSUP;
++
++   uint64_t flags;
++   memcpy(&flags, p + 0x90, sizeof(flags));
++   uint64_t modifier;
++   if (flags & (1ull << 5)) { /* AFBC */
++      uint64_t block_mode;
++      if (!(flags & (1ull << 36))) {
++         block_mode = (flags & (1ull << 38)) ? 3 : 1;
++      } else {
++         uint32_t wide;
++         memcpy(&wide, p + 0xc0, 4);
++         block_mode = wide == 0 ? 2 : 4;
++      }
++      modifier = 0x0800000000000000ull | block_mode;
++      if ((flags >> 37) & 1) modifier |= 1ull << 8;  /* TILED */
++      if ((flags >> 35) & 1) modifier |= 1ull << 5;  /* SPLIT */
++      if ((flags >> 39) & 1) modifier |= 1ull << 10;
++      if ((flags >> 40) & 1) modifier |= 1ull << 11;
++      if ((flags >> 41) & 1) modifier |= 1ull << 4;  /* YTR */
++      if ((flags >> 42) & 1) modifier |= 1ull << 6;  /* SPARSE */
++      if ((flags >> 43) & 1) modifier |= 1ull << 12;
++   } else {
++      modifier = (flags & (1ull << 34)) ? 0x0400000000000002ull : 0;
++   }
++
++   memset(out, 0, sizeof(*out));
++   out->drm_fourcc = fourcc;
++   out->modifier = modifier;
++   out->num_planes = 1;
++   out->layer_count = 1;
++   out->fds[0] = fallback_pick_dmabuf_fd(h, 0);
++   out->offsets[0] = 0;
++   out->strides[0] = hnd->pixel_stride * bpp;
++   return 0;
++}
++
+ /* returns # of fds, and by reference the actual fds */
+ static unsigned
+ get_native_buffer_fds(const native_handle_t *handle, int fds[3])
+@@ -109,6 +342,11 @@ fallback_gralloc_get_buffer_info(struct u_gralloc *gralloc,
+    if (hnd->handle->numFds == 0)
+       return -EINVAL;
+ 
++   if (fallback_libui_get_buffer_info(hnd, out) == 0)
++      return 0;
++   if (mtk_handle_basic_info(hnd, out) == 0)
++      return 0;
++
+    if (is_hal_format_yuv(hnd->hal_format)) {
+       int ret = fallback_gralloc_get_yuv_info(gralloc, hnd, out);
+       /*
+@@ -156,6 +394,14 @@ fallback_gralloc_get_buffer_info(struct u_gralloc *gralloc,
+    }
+ #endif
+ 
++   /* A buffer whose modifier could not be determined cannot be imported by
++    * drivers that require a valid pan_mod handler; refuse it explicitly
++    * instead of handing DRM_FORMAT_MOD_INVALID up the stack. */
++   if (out->modifier == DRM_FORMAT_MOD_INVALID) {
++      mesa_loge("gralloc: unable to determine buffer modifier");
++      return -ENOTSUP;
++   }
++
+    return 0;
+ }
+ 
+diff --git a/src/vulkan/runtime/vk_android.c b/src/vulkan/runtime/vk_android.c
+index 26dc74b..31e9dd0 100644
+--- a/src/vulkan/runtime/vk_android.c
++++ b/src/vulkan/runtime/vk_android.c
+@@ -53,6 +53,7 @@
+ #endif
+ 
+ #include <unistd.h>
++#include <sys/stat.h>
+ 
+ static struct u_gralloc *_gralloc;
+ 
+@@ -208,6 +209,26 @@ vk_gralloc_to_drm_explicit_layout(
+    return VK_SUCCESS;
+ }
+ 
++static int
++vk_android_pick_dmabuf_fd(const native_handle_t *handle)
++{
++   if (!handle || handle->numFds <= 0)
++      return -1;
++
++   /* Standard gralloc layouts put the dma-buf first, but some vendors
++    * (e.g. MediaTek) store an "extra" anon fd at index 0 and the dma-buf
++    * later. A dma-buf reports the allocation size through fstat, while the
++    * side-band fds (gralloc_extra, ashmem) report zero. */
++   struct stat st;
++   if (fstat(handle->data[0], &st) == 0 && st.st_size > 0)
++      return handle->data[0];
++   for (int i = 1; i < handle->numFds; i++) {
++      if (fstat(handle->data[i], &st) == 0 && st.st_size > 0)
++         return handle->data[i];
++   }
++   return handle->data[0];
++}
++
+ VkResult
+ vk_android_import_anb_memory(struct vk_device *device,
+                              struct vk_image *image,
+@@ -216,7 +237,7 @@ vk_android_import_anb_memory(struct vk_device *device,
+ {
+    assert(anb && anb->handle && anb->handle->numFds > 0);
+ 
+-   int dma_buf_fd = anb->handle->data[0];
++   int dma_buf_fd = vk_android_pick_dmabuf_fd(anb->handle);
+ 
+    /* Query image memory requirements for size and supported memory types */
+    VkMemoryRequirements mem_reqs;
+diff --git a/src/panfrost/vulkan/panvk_android.c b/src/panfrost/vulkan/panvk_android.c
+index 362c6f2..233f050 100644
+--- a/src/panfrost/vulkan/panvk_android.c
++++ b/src/panfrost/vulkan/panvk_android.c
+@@ -123,6 +123,10 @@ panvk_android_anb_init(struct panvk_device *dev,
+                                       PANVK_MAX_PLANES);
+    if (result != VK_SUCCESS)
+       return result;
++   if (mod_info.drmFormatModifier == DRM_FORMAT_MOD_INVALID) {
++      return panvk_errorf(dev->vk.base.device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
++                          "Android native buffer has no DRM format modifier");
++   }
+ 
+    mod_info.pNext = create_info->pNext;
+    const VkExternalMemoryImageCreateInfo external_info = {
+diff --git a/src/panfrost/vulkan/panvk_image.c b/src/panfrost/vulkan/panvk_image.c
+index bc9dff8..e850e6b 100644
+--- a/src/panfrost/vulkan/panvk_image.c
++++ b/src/panfrost/vulkan/panvk_image.c
+@@ -492,6 +492,11 @@ panvk_image_init_layouts(struct panvk_image *image,
+ 
+    const struct pan_mod_handler *mod_handler =
+       pan_mod_get_handler(arch, image->vk.drm_format_mod);
++   if (mod_handler == NULL) {
++      return panvk_errorf(image->vk.base.device, VK_ERROR_FORMAT_NOT_SUPPORTED,
++                          "unsupported DRM format modifier 0x%016" PRIx64,
++                          image->vk.drm_format_mod);
++   }
+    const bool should_checksum =
+       arch >= 10 && panvk_should_checksum(image, pCreateInfo, arch);
+    image->crc_safe_external = should_checksum && wsi_info != NULL;
+diff --git a/src/panfrost/lib/kmod/kbase_kmod.c b/src/panfrost/lib/kmod/kbase_kmod.c
+index 6a1d70f..c4204ed 100644
+--- a/src/panfrost/lib/kmod/kbase_kmod.c
++++ b/src/panfrost/lib/kmod/kbase_kmod.c
+@@ -1073,11 +1081,22 @@ kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
+             break;
+          }
+       }
+-      if (import_ret == 0 || errno != EINVAL)
++      if (import_ret) {
++         if (getenv("PANVK_KBASE_TRACE_IMPORT"))
++            fprintf(stderr, "[kbase-import] set=%u errno=%d (%s) variant=%u\n",
++                    i, errno, strerror(errno), import_variant);
++      }
++      if (import_ret == 0)
++         break;
++      if (!getenv("PANVK_KBASE_TRACE_IMPORT") && errno != EINVAL)
+          break;
+    }
+-   if (import_ret)
++   if (import_ret) {
++      if (getenv("PANVK_KBASE_TRACE_IMPORT"))
++         fprintf(stderr, "[kbase-import] failed errno=%d (%s) variant=%d\n",
++                 errno, strerror(errno), import_variant);
+       goto error;
++   }
+ 
+    bool valid = cookie && cookie <= INT64_MAX &&
+                 !(cookie & (KBASE_PAGE_SIZE - 1)) &&

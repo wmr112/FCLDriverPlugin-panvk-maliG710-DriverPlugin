@@ -1,0 +1,75 @@
+From: wmr <wmr112@users.noreply.github.com>
+Subject: [PATCH] panvk/kbase: advertise Android AHB / native_buffer extensions
+
+panvk_kbase_physical_device_capabilities() rebuilds the device extension
+table from scratch and, unlike the generic panvk path, never sets the
+VK_ANDROID_* device extensions.  The Android platform Vulkan loader
+(libvulkan.so) wraps VK_KHR_swapchain using the driver's
+VK_ANDROID_native_buffer implementation and on device creation strips
+VK_KHR_swapchain from the extension list passed to the ICD, then queries
+the driver's device proc addresses for the swapchain front-end commands.
+When the driver does not advertise VK_ANDROID_external_memory_android_hardware_buffer
+/ VK_ANDROID_native_buffer, those lookups fail ("missing dev proc:
+vkCreateSwapchainKHR", ...) and the loader fails vkCreateDevice with
+VK_ERROR_INITIALIZATION_FAILED, so Zink cannot initialize on Android
+(FCL/Zalith "GLFW: Failed to create window context!").
+
+Advertise VK_ANDROID_external_memory_android_hardware_buffer,
+VK_ANDROID_native_buffer and VK_ANDROID_external_format_resolve for kbase
+devices when u_gralloc is available, and fill the corresponding properties
+(nullColorAttachmentWithExternalFormatResolve, chroma offsets, sharedImage)
+in panvk_kbase_physical_device_properties(), matching the generic panvk
+path.  The common device entrypoints already provide the
+vkGetSwapchainGrallocUsage* / vkAcquireImageANDROID /
+vkQueueSignalReleaseImageANDROID / vkGetMemoryAndroidHardwareBufferANDROID
+implementations.
+---
+ src/panfrost/vulkan/panvk_kbase_device.c | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/src/panfrost/vulkan/panvk_kbase_device.c b/src/panfrost/vulkan/panvk_kbase_device.c
+index f7bf6e2..01dbd8a 100644
+--- a/src/panfrost/vulkan/panvk_kbase_device.c
++++ b/src/panfrost/vulkan/panvk_kbase_device.c
+@@ -7,6 +7,7 @@
+ 
+ #include "panvk_kbase_device.h"
+ #include "panvk_instance.h"
++#include "vk_android.h"
+ #include "panvk_physical_device.h"
+ #include "panvk_kbase_sync.h"
+ #include "panvk_kbase_timeline.h"
+@@ -233,9 +234,17 @@ panvk_kbase_physical_device_capabilities(struct vk_device_extension_table *exten
+    const bool api13 = api12 && !rollback_1_2;
+    const bool api14 = api13 && !rollback_1_3;
+    const bool wsi_enabled = panvk_kbase_wsi_mode() != PANVK_KBASE_WSI_DISABLED;
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++   const bool has_gralloc = vk_android_get_ugralloc() != NULL;
++#endif
+ 
+    if (extensions) {
+       *extensions = (struct vk_device_extension_table){0};
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++      extensions->ANDROID_external_memory_android_hardware_buffer = has_gralloc;
++      extensions->ANDROID_native_buffer = has_gralloc;
++      extensions->ANDROID_external_format_resolve = has_gralloc;
++#endif
+       extensions->KHR_external_memory = true;
+       extensions->KHR_external_memory_fd = true;
+       extensions->EXT_external_memory_dma_buf = true;
+@@ -862,6 +879,15 @@ panvk_kbase_physical_device_properties(struct vk_properties *properties)
+ 
+    properties->maxTimelineSemaphoreValueDifference = UINT64_MAX;
+ 
++#ifdef VK_USE_PLATFORM_ANDROID_KHR
++   const bool has_gralloc = vk_android_get_ugralloc() != NULL;
++   /* VK_ANDROID_external_format_resolve / VK_ANDROID_native_buffer */
++   properties->nullColorAttachmentWithExternalFormatResolve = has_gralloc;
++   properties->externalFormatResolveChromaOffsetX = VK_CHROMA_LOCATION_MIDPOINT;
++   properties->externalFormatResolveChromaOffsetY = VK_CHROMA_LOCATION_MIDPOINT;
++   properties->sharedImage = vk_android_get_front_buffer_usage() != 0;
++#endif
++
+    if (properties->apiVersion < VK_API_VERSION_1_4) {
+       properties->polygonModePointSize = false;
+       properties->maxCullDistances = 0;

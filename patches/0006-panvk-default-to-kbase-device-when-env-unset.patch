@@ -1,0 +1,102 @@
+From: wmr <wmr112@users.noreply.github.com>
+Subject: [PATCH] panvk/kbase: default to /dev/mali0 when PANVK_KBASE_DEVICE is unset
+
+Android launchers (FCL/Zalith driver plugins) load libvulkan_panfrost.so
+without setting PANVK_KBASE_DEVICE / PAN_KMOD_RESTRICT_TO_BACKENDS. In that
+case panvk_kbase_select_device() returns SELECTION_DEFAULT, so the instance
+uses the generic extension table and falls back to DRM enumeration; Android
+has no DRM render node, so vkEnumeratePhysicalDevices reports zero devices
+and Zink crashes / fails to initialise.
+
+When PANVK_KBASE_DEVICE is unset and /dev/mali0 exists, default to
+/dev/mali0 with the kbase backend restriction so instance extensions and
+physical-device enumeration match the explicit-env path. The explicit env
+validation behavior is unchanged, and systems without /dev/mali0 keep the
+previous DRM default.
+
+Update panvk_kbase_instance_test to expect the auto-selected kbase instance
+when /dev/mali0 is present.
+---
+ src/panfrost/vulkan/panvk_instance.c              | 22 +++++++++++++++++----
+ src/panfrost/vulkan/tests/panvk_kbase_instance_test.c | 12 ++++++++----
+ 2 files changed, 29 insertions(+), 7 deletions(-)
+
+diff --git a/src/panfrost/vulkan/panvk_instance.c b/src/panfrost/vulkan/panvk_instance.c
+index 034fe74..f6b85c0 100644
+--- a/src/panfrost/vulkan/panvk_instance.c
++++ b/src/panfrost/vulkan/panvk_instance.c
+@@ -18,6 +18,7 @@
+ 
+ #include <stdlib.h>
+ #include <string.h>
++#include <unistd.h>
+ 
+ #include "vk_alloc.h"
+ #include "vk_log.h"
+@@ -267,6 +268,18 @@ panvk_kbase_instance_extension_table(void)
+              ? &panvk_kbase_no_wsi_instance_extensions
+              : &panvk_kbase_instance_extensions;
+ }
++
++/* Launchers (FCL/Zalith plugin, etc.) do not set PANVK_KBASE_DEVICE, and
++ * Android has no DRM render node for the default DRM enumeration path. When
++ * the kbase device node exists, default to it as an explicit kbase device so
++ * that instance extensions and physical-device enumeration match. */
++static bool
++panvk_kbase_use_default_device(void)
++{
++   return !os_get_option("PANVK_KBASE_DEVICE") &&
++          access("/dev/mali0", F_OK) == 0;
++}
+ #endif
+ 
+ static VkResult
+@@ -387,9 +400,14 @@ panvk_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
+       &dispatch_table, &wsi_instance_entrypoints, false);
+    const struct vk_instance_extension_table *extensions = &panvk_instance_extensions;
+ #ifdef HAVE_PAN_KMOD_KBASE
++   const char *kbase_device = os_get_option("PANVK_KBASE_DEVICE");
++   const char *kbase_restriction = os_get_option("PAN_KMOD_RESTRICT_TO_BACKENDS");
++   if (panvk_kbase_use_default_device()) {
++      kbase_device = "/dev/mali0";
++      kbase_restriction = "kbase";
++   }
+    instance->kbase.selection = panvk_kbase_select_device(
+-      os_get_option("PANVK_KBASE_DEVICE"),
+-      os_get_option("PAN_KMOD_RESTRICT_TO_BACKENDS"), instance->kbase.path);
++      kbase_device, kbase_restriction, instance->kbase.path);
+    if (instance->kbase.selection == PANVK_KBASE_SELECTION_INVALID) {
+       vk_free(pAllocator, instance);
+       return VK_ERROR_INITIALIZATION_FAILED;
+@@ -468,7 +486,7 @@ panvk_EnumerateInstanceExtensionProperties(const char *pLayerName,
+       return panvk_error(NULL, VK_ERROR_LAYER_NOT_PRESENT);
+ 
+ #ifdef HAVE_PAN_KMOD_KBASE
+-   if (os_get_option("PANVK_KBASE_DEVICE")) {
++   if (os_get_option("PANVK_KBASE_DEVICE") || panvk_kbase_use_default_device()) {
+       return vk_enumerate_instance_extension_properties(
+          panvk_kbase_instance_extension_table(), pPropertyCount, pProperties);
+    }
+diff --git a/src/panfrost/vulkan/tests/panvk_kbase_instance_test.c b/src/panfrost/vulkan/tests/panvk_kbase_instance_test.c
+index d49ba45..9e73fb5 100644
+--- a/src/panfrost/vulkan/tests/panvk_kbase_instance_test.c
++++ b/src/panfrost/vulkan/tests/panvk_kbase_instance_test.c
+@@ -124,10 +124,14 @@ main(void)
+    VkInstance drm_instance;
+    assert(create_instance(&drm_instance, NULL) == VK_SUCCESS);
+    struct panvk_instance *drm = panvk_instance_from_handle(drm_instance);
+-   assert(drm->kbase.selection == PANVK_KBASE_SELECTION_DEFAULT);
+-   assert(drm->vk.physical_devices.try_create_for_drm == panvk_physical_device_try_create);
+-   assert(!drm->vk.physical_devices.enumerate);
+-   assert(drm->vk.supported_extensions == &panvk_instance_extensions);
++   const bool has_mali0 = access("/dev/mali0", F_OK) == 0;
++   assert(drm->kbase.selection == (has_mali0 ? PANVK_KBASE_SELECTION_EXPLICIT
++                                             : PANVK_KBASE_SELECTION_DEFAULT));
++   assert(drm->vk.physical_devices.try_create_for_drm ==
++          (has_mali0 ? NULL : panvk_physical_device_try_create));
++   assert((drm->vk.physical_devices.enumerate == panvk_enumerate_kbase) == has_mali0);
++   assert(drm->vk.supported_extensions ==
++          (has_mali0 ? &panvk_kbase_instance_extensions : &panvk_instance_extensions));
+    setenv("PANVK_KBASE_DEVICE", "/dev/mali0", 1);
+    VkInstance invalid;
+    assert(create_instance(&invalid, NULL) == VK_ERROR_INITIALIZATION_FAILED);

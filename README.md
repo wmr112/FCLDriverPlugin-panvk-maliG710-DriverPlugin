@@ -1,72 +1,100 @@
-# FCLDriverPlugin
+# FCLDriverPlugin — PanVK 26.3 for Mali-G710 (MT6983 / kbase)
 
-FoldCraftLauncher（FCL）的自定义 Vulkan 驱动插件模板。把驱动 `.so` 按本模板打包成 APK 安装，即可在 FCL 的「版本设置 → 驱动」中选择使用。
+Fork of [FCL-Team/FCLDriverPlugin](https://github.com/FCL-Team/FCLDriverPlugin), packaging a
+**Mesa 26.3 panvk (panfrost)** Vulkan driver port for **Mali-G710 MC10 / MediaTek MT6983
+(Dimensity 9000, OnePlus Ace 2V / PHP110, Android 16, kbase UAPI 1.18)** as an
+[Fold Craft Launcher (FCL)](https://github.com/FCL-Team/FoldCraftLauncher) driver plugin APK.
 
-A driver plugin template for FoldCraftLauncher. Package a Vulkan driver's `.so` files into an APK with this template and select it in FCL under *Version Settings → Driver*.
+## 下载与使用
 
-## 插件契约 / Plugin contract
+- 成品 APK：仓库根目录的 `PanVK-26.3-G710-fcl-plugin.apk`
+  - 包名 `com.mio.plugin.renderer.panvk263g710`，驱动显示名 `PanVK 26.3 G710`，`driver_lib=libvulkan_panfrost.so`，`driver_gpu=mali`
+  - 版本 v1.4（versionCode 5）；APK sha256 `8fb0ec3aacf2d4e1443c81b1029c5092a0f00a6f0f735437df8e24037a982457`，内嵌驱动 sha256 `392bdbc6f4fa74d085b021f5a0d59334587cca23fc0ace3377bd011effd40e29`
+- 安装后打开 FCL →「版本设置 → 驱动」选 `PanVK 26.3 G710`，并确保**关闭**「使用系统 Vulkan 驱动」；
+  图形后端选 Zink / Kopper（MC 26.x 也可直接用其 Vulkan 后端）。
 
-FCL 通过插件 APK 的 manifest metaData 识别驱动插件：
+## 实测结果（FCL 1.3.5.5，OnePlus Ace 2V / MT6983）
 
-FCL identifies driver plugins through manifest metadata:
+- **Minecraft 1.21.11 Fabric + Zink/Kopper**：进入主菜单和世界正常渲染，约 60 fps；
+  GL 报告 `OpenGL 4.6 (Compatibility Profile) Mesa 23.0.4`、`zink (Mali-G710 MC10)`。
+  长时间运行后偶发 device lost（已知问题，未继续排查）。
+- **Minecraft 26.3 Fabric（RenderPearl Vulkan 后端）**：`Vulkan 1.4.0 panvk / Mesa 26.3.0-devel`，
+  `Mali-G710 MC10`，超平坦世界 64–67 fps。
+- 日志确认：`DriverSupp: Loaded custom driver (libvulkan_panfrost.so)`、
+  `MESA: info: gralloc: using libui GraphicBufferMapper for buffer layouts`。
 
-| metaData | 说明 / Description | 示例 / Example | 缺省 / Default |
-|---|---|---|---|
-| `fclPlugin` | 固定为 `true` / must be `true` | `true` | 必填 / required |
-| `driver` | 启动器内显示的驱动名 / display name in the launcher | `Turnip 24.3.2`、`PanVK 26.3` | 必填 / required |
-| `driver_lib` | 驱动库文件名，须存在于 APK 的 jniLibs 中 / driver library file name, must exist in the APK's jniLibs | `libvulkan_freedreno.so`、`libvulkan_panfrost.so` | `libvulkan_freedreno.so` |
-| `driver_gpu` | 驱动适配的 GPU 家族 / the GPU family the driver targets：`adreno` / `mali` / `any` | panvk 填 `mali` | `adreno` |
+## 驱动修复（相对 Alhkxsj/mesa `dimensity-9000` 基线）
 
-以上值均经 `app/build.gradle.kts` 的 `manifestPlaceholders` 配置，模板已内置 Turnip 示例值，开箱即可构建。
+针对该机型的 8 个本地补丁，全部在 `patches/` 中：
 
-All values are configured via `manifestPlaceholders` in `app/build.gradle.kts`. The template ships with Turnip values and builds out of the box.
+| 补丁 | 内容 |
+|---|---|
+| 0001 | UAPI 1.18 无 CSG ioctl 58 时回退 1.6 CSG 布局 + CPU tiler-heap renewal（修 `vkCreateDevice` INITIALIZATION_FAILED） |
+| 0002 | kbase 接受 SAME_VA 可执行 BO（修 pipeline 创建 OOM） |
+| 0003 | tiler heap 续期前先 drain 旧帧（修异步提交 DeviceLost） |
+| 0004 | `PANVK_KBASE_DIAG_CSF=1` 时打印 CSG group 错误详情 |
+| 0005 | 默认关闭 `VK_EXT_multisampled_render_to_single_sampled`（MSRTSS 导致 Zink 显存暴涨 / LMK；`PANVK_KBASE_EXPERIMENT=msrtss` 可重新开启） |
+| 0006 | 未设 `PANVK_KBASE_DEVICE` 且存在 `/dev/mali0` 时默认走 `/dev/mali0` + kbase 后端（FCL 只传 `DRIVER_PATH/LIB/GPU`，否则枚举 0 设备） |
+| 0007 | kbase 设备能力表补上 `VK_ANDROID_external_memory_android_hardware_buffer` / `VK_ANDROID_native_buffer` / `VK_ANDROID_external_format_resolve`（Android 平台 loader 依赖其实现 `VK_KHR_swapchain`） |
+| 0008 | 运行时 `dlopen("libui.so")` 查 `GraphicBufferMapper` 获取真实 fourcc / DRM modifier / plane 布局（MTK 为 ARM AFBC `0x0800000000000151`），MTK `private_handle_t` 解码作回退；按 `fstat` 选真正的 dma-buf fd；modifier 无效时返回错误而非空指针崩溃 |
 
-## 制作驱动插件 / Building a driver plugin
+此外还移植了 Android WSI（`VK_KHR_android_surface`、AHB/ANB AHB swapchain、
+`vkGetAndroidHardwareBufferPropertiesANDROID`、应用可直接 `dlopen` 的 ICD 导出符号等），
+汇总 diff 见 `patches/validated-driver-plus-android-wsi.patch`。更多验证细节见
+`patches/G710-VALIDATION.md`。
 
-1. **放入驱动库 / Add the driver libraries**
-   把驱动 `.so` 放入 `app/src/main/jniLibs/arm64-v8a/`，驱动依赖的其他 `.so` 一并放入。
-   Put the driver `.so` into `app/src/main/jniLibs/arm64-v8a/`, together with any `.so` it depends on.
-   - Turnip（Adreno）：`libvulkan_freedreno.so`
-   - panvk（Mali）：**`libvulkan_panfrost.so`**（Mesa panvk 的 ICD 库名沿用 panfrost，注意不是 `libvulkan_panvk.so` / Mesa's panvk ICD is named after panfrost, not `libvulkan_panvk.so`）
+> 这些补丁目前只存在于本 fork / 本地工作区，**未推送到 Alhkxsj/mesa 上游**。
 
-2. **修改 `app/build.gradle.kts` / Edit `app/build.gradle.kts`**
+## 从源码构建 APK
 
-   ```kotlin
-   //应用名
-   //app name
-   resValue("string","app_name","PanVK 26.3")
-   //包名后缀（每个驱动唯一，多个插件可共存）
-   //package name Suffix (unique per driver so multiple plugins can coexist)
-   applicationIdSuffix = ".panvk263"
+`app/src/main/jniLibs/arm64-v8a/` 已放入预编译好的 Bionic 驱动与依赖，直接用模板即可构建：
 
-   manifestPlaceholders["driver"] = "PanVK 26.3"
-   manifestPlaceholders["driverLib"] = "libvulkan_panfrost.so"
-   manifestPlaceholders["driverGpu"] = "mali"
-   ```
+```bash
+./gradlew assembleRelease
+```
 
-3. **构建并安装 / Build and install**
+jniLibs 内容：
 
-   ```bash
-   ./gradlew assembleRelease
-   ```
+- `libvulkan_panfrost.so` — 交叉编译的 Android/Bionic 版 panvk ICD（含上述 0001–0008 与 Android WSI 修改）
+- `libc++_shared.so`、`libandroid-shmem.so` — 驱动依赖的运行库
+- `liblinkerhook.so` — 取自 Zalith Launcher 2.9.3，用于解决启动器进程「Vulkan 检测」在插件目录里
+  找不到 `liblinkerhook.so` 的问题（FCL 使用自带的 linkerhook，不受影响）
 
-   安装生成的 APK，在 FCL「版本设置 → 驱动」中选择该驱动。
-   Install the APK and pick the driver in FCL under *Version Settings → Driver*.
+`app/build.gradle.kts` 已配置：
 
-## FCL 如何加载驱动 / How FCL loads the driver
+```kotlin
+resValue("string","app_name","PanVK 26.3 G710")
+applicationIdSuffix = ".panvk263g710"
+manifestPlaceholders["driver"] = "PanVK 26.3 G710"
+manifestPlaceholders["driverLib"] = "libvulkan_panfrost.so"
+manifestPlaceholders["driverGpu"] = "mali"
+```
 
-- FCL 把插件解压出的 native 库目录作为 `DRIVER_PATH` 传入游戏进程，linkerhook 拦截 libvulkan 加载器的 `android_dlopen_ext`，按 `driver_lib` 从该目录加载驱动库。
-  FCL passes the plugin's extracted native library directory as `DRIVER_PATH` to the game process; a linker hook intercepts the Vulkan loader's `android_dlopen_ext` and loads the library named by `driver_lib` from that directory.
-- 仅当设备 GPU 家族与 `driver_gpu` 匹配时才启用自定义驱动路径，否则回落系统驱动。
-  The custom driver path is only engaged when the device's GPU family matches `driver_gpu`; otherwise the system driver is used.
-- 启动前的「检测 Vulkan」会按实际枚举到的版本/扩展/特性评估各 MC 版本的支持情况；驱动初始化失败时自动回落系统驱动并提示。
-  The pre-launch Vulkan check evaluates per-MC-version support from the actually enumerated version/extensions/features; if driver initialization fails, FCL falls back to the system driver and says so.
-- `driver_lib` / `driver_gpu` 需要支持自定义驱动加载的 FCL 版本（仅内置 Turnip 的旧版本会忽略这两个键）。
-  `driver_lib` / `driver_gpu` require an FCL build with generic custom driver support (older builds that only bundle Turnip ignore these keys).
+## 插件契约（FCLDriverPlugin）
 
-## 参考 / Reference
+FCL 通过插件 APK 的 manifest metaData 识别驱动插件（由 `app/build.gradle.kts` 的
+`manifestPlaceholders` 写入，见 `app/src/main/AndroidManifest.xml`）：
 
-- Turnip 驱动构建 / Turnip builds: [K11MCH1/AdrenoToolsDrivers](https://github.com/K11MCH1/AdrenoToolsDrivers)
-- panvk（Mali，kbase 内核）: [zenithblue-oss/panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android)、[FristOneRR-Panvk-Driver](https://github.com/FristOneRR/FristOneRR-Panvk-Driver)
-  （上游 Mesa panvk 仅支持 panfrost/panthor 主线内核；量产 Mali 设备为 mali_kbase，需使用上述移植构建 / upstream Mesa panvk only supports the panfrost/panthor mainline kernel drivers, while production Mali devices ship mali_kbase — use the kbase ports above）
-- 相关 issue / Related issues: [FoldCraftLauncher #1614](https://github.com/FCL-Team/FoldCraftLauncher/issues/1614)、[#1937](https://github.com/FCL-Team/FoldCraftLauncher/issues/1937)
+| metaData | 说明 | 本插件取值 |
+|---|---|---|
+| `fclPlugin` | 固定 `true` | `true` |
+| `driver` | 启动器内显示的驱动名 | `PanVK 26.3 G710` |
+| `driver_lib` | 驱动库文件名（须在 APK jniLibs 中） | `libvulkan_panfrost.so` |
+| `driver_gpu` | 驱动适配的 GPU 家族：`adreno` / `mali` / `any` | `mali` |
+
+## 仓库结构
+
+```
+app/                      插件模板 app（build.gradle.kts、Manifest、jniLibs、图标等）
+gradle/, gradlew*         模板 Gradle Wrapper
+patches/                  驱动源码补丁 0001–0008、总 diff、验证记录
+PanVK-26.3-G710-fcl-plugin.apk   预编译成品 APK（v1.4 / versionCode 5）
+README.md
+```
+
+## 上游与参考
+
+- 模板：[FCL-Team/FCLDriverPlugin](https://github.com/FCL-Team/FCLDriverPlugin)
+- 驱动源码基线：[Alhkxsj/mesa](https://github.com/Alhkxsj/mesa)（`dimensity-9000` 分支）
+- 相关移植参考：[zenithblue-oss/panvk-kbase-android](https://github.com/zenithblue-oss/panvk-kbase-android)、
+  [FristOneRR/FristOneRR-Panvk-Driver](https://github.com/FristOneRR/FristOneRR-Panvk-Driver)

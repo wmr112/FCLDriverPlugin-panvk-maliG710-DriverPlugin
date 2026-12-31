@@ -13,6 +13,7 @@ captures/
 .externalNativeBuild/
 .cxx/
 *.apk
+!/PanVK-*.apk
 output.json
 
 # IntelliJ

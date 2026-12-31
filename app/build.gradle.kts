@@ -11,8 +11,8 @@ android {
         applicationId = "com.mio.plugin.renderer"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 5
+        versionName = "1.4"
     }
 
     buildTypes {
@@ -22,20 +22,20 @@ android {
         configureEach {
             //应用名
             //app name
-            resValue("string","app_name","Turnip 24.3.2")
+            resValue("string","app_name","PanVK 26.3 G710")
             //包名后缀
             //package name Suffix
-            applicationIdSuffix = ".turnip2432"
+            applicationIdSuffix = ".panvk263g710"
 
             //驱动在启动器内显示的名称
             //The name displayed by the driver in the launcher
-            manifestPlaceholders["driver"] = "Turnip 24.3.2"
+            manifestPlaceholders["driver"] = "PanVK 26.3 G710"
             //驱动库文件名（须存在于 src/main/jniLibs/<abi>/ 下）
             //Driver library file name (must exist under src/main/jniLibs/<abi>/)
-            manifestPlaceholders["driverLib"] = "libvulkan_freedreno.so"
+            manifestPlaceholders["driverLib"] = "libvulkan_panfrost.so"
             //驱动适配的 GPU 家族：adreno / mali / any
             //The GPU family the driver targets: adreno / mali / any
-            manifestPlaceholders["driverGpu"] = "adreno"
+            manifestPlaceholders["driverGpu"] = "mali"
         }
     }
     compileOptions {
